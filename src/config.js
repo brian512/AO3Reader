@@ -14,8 +14,20 @@ export const DEFAULT_SCRAPLING_TIMEOUT_MS = 60000;
 export const DEFAULT_PORT = 4173;
 export const FETCH_MODES = ['auto', 'stealthy', 'http'];
 
-const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-const VENV_PYTHON = path.join(REPO_ROOT, '.venv', 'bin', 'python');
+export const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+
+export function venvPythonPath(root = REPO_ROOT, platform = process.platform) {
+  return platform === 'win32'
+    ? path.join(root, '.venv', 'Scripts', 'python.exe')
+    : path.join(root, '.venv', 'bin', 'python');
+}
+
+export function resolveScraplingPython(config) {
+  if (config.scraplingPython) return config.scraplingPython;
+  const venv = venvPythonPath(REPO_ROOT, process.platform);
+  if (fs.existsSync(venv)) return venv;
+  return process.platform === 'win32' ? 'python' : 'python3';
+}
 
 function intFromEnv(env, name, fallback, { min = 0, max = Number.MAX_SAFE_INTEGER, allowZero = false } = {}) {
   const raw = env[name];
@@ -67,9 +79,10 @@ export function loadConfig(env = process.env) {
   );
   const scraplingScript =
     env.AO3R_SCRAPLING_SCRIPT || path.join(REPO_ROOT, 'scripts', 'scrapling_fetch.py');
-  const scraplingPython =
-    env.AO3R_SCRAPLING_PYTHON ||
-    (fs.existsSync(VENV_PYTHON) ? VENV_PYTHON : 'python3');
+  // null = auto: prefer project .venv python (OS-specific path), else python3/python.
+  const scraplingPython = env.AO3R_SCRAPLING_PYTHON
+    ? String(env.AO3R_SCRAPLING_PYTHON)
+    : null;
 
   const port = intFromEnv(
     env,

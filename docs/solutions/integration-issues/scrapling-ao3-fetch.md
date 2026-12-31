@@ -64,7 +64,13 @@ Scrapling 0.5.4 安装在项目 `.venv`（`pip install "scrapling[fetchers]"`）
 - 通道列表：`stealthy`、`http`；`auto` 先 stealthy，仅当错误码 `SCRAPLING_FAILED` 时重新 `limiter.waitForSlot` 等待一个完整 6s 槽位后尝试 http。
 - `SCRAPLING_UNAVAILABLE`（依赖缺失，两通道都不可用）、`RATE_LIMITED`、`PLATFORM_BLOCKED`、解析错误都不降级重试；429/403 写入冷却。
 
-**配置 `src/config.js`**：`AO3R_FETCH_MODE=auto|stealthy|http`；`AO3R_SCRAPLING_PYTHON` 默认 `.venv/bin/python`（存在时）否则 `python3`；`AO3R_SCRAPLING_TIMEOUT_MS` 默认 60000；`SOLVE_CLOUDFLARE/HEADLESS/REAL_CHROME/DISABLE_RESOURCES` 默认 true；`AO3R_SCRAPLING_PROXY`/`USERAGENT`/`IMPERSONATE` 可选；移除 OpenCLI/AO3R_CONTACT/HTTP_TIMEOUT 配置。
+**配置 `src/config.js`**：`AO3R_FETCH_MODE=auto|stealthy|http`；`AO3R_SCRAPLING_PYTHON` 默认 `null`（自动解析：macOS/Linux `.venv/bin/python`、Windows `.venv\Scripts\python.exe`，否则 `python3`/`python`；`resolveScraplingPython(config)`）；`AO3R_SCRAPLING_TIMEOUT_MS` 默认 60000；`SOLVE_CLOUDFLARE/HEADLESS/REAL_CHROME/DISABLE_RESOURCES` 默认 true；`AO3R_SCRAPLING_PROXY`/`USERAGENT`/`IMPERSONATE` 可选；`AO3R_AUTO_INSTALL` 默认 `1`；移除 OpenCLI/AO3R_CONTACT/HTTP_TIMEOUT 配置。
+
+**启动环境检查与跨平台安装（补充）**：
+
+- `ao3r serve` 启动前调用 `ensureServeEnvironment`（`src/environment.js`）→ `inspectEnvironment`（`src/fetchers.js`）检查 Node >= 22、Python >= 3.10、桥接脚本、Scrapling、浏览器（`--check` 扩展输出 `browser` 与 `issues`）。
+- 缺 Scrapling（`scrapling_missing`，`autoInstallable: true`）时默认自动执行 `node scripts/setup-scrapling.js`（`src/environment.js` 用 `process.execPath` 跨平台启动），完成后重新检查；`AO3R_AUTO_INSTALL=0` 可关闭。安装失败或仍缺浏览器时逐项打印修复建议，WebUI 仍启动（缓存可读）。
+- `scripts/setup-scrapling.js` 替代原 `.sh`：macOS/Linux `.venv/bin/python`，Windows `.venv\Scripts\python.exe`；Windows 创建 venv 依次尝试 `python`、`py -3`、`python3`；不依赖 `/bin/sh`。Python `detect_browser()` 按平台探测 Chrome（macOS app、Linux PATH、Windows `Program Files`/`Program Files (x86)`/`LOCALAPPDATA` 的 `chrome.exe`）；guidance 中的 `scrapling install` 路径也按平台显示（`scrapling` / `scrapling.exe`）。
 
 ## Prevention
 

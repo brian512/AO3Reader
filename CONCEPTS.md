@@ -57,7 +57,10 @@ AO3 上的一个作品页，URL 形如 `https://archiveofourown.org/works/<id>`�
 - **http 通道**：Scrapling `Fetcher.get`（curl_cffi 的浏览器 TLS/请求头伪装，无浏览器）；备选通道；在 Cloudflare 挑战下返回 403，此时不降级重试而是 `PLATFORM_BLOCKED` 冷却。
 
 ### Scrapling 桥接（scrapling_fetch.py）
-`scripts/scrapling_fetch.py` 是 Node 与 Scrapling 之间的子进程桥接：`<python> scripts/scrapling_fetch.py <stealthy|http> <url>`，stdout 输出单个 JSON（`{ok:true,status,url,html,headers,elapsedMs}` 或 `{ok:false,error:{kind,message}}`），Scrapling 日志走 stderr。`--check` 用于 `ao3r setup` 检查运行时。**Scrapling 自带重试在桥接里固定 `retries=1`、`retry_delay=0`**，限频只由 AO3Reader 的 RateLimiter 控制。`AO3R_SCRAPLING_PYTHON` 默认优先项目 `.venv/bin/python`。
+`scripts/scrapling_fetch.py` 是 Node 与 Scrapling 之间的子进程桥接：`<python> scripts/scrapling_fetch.py <stealthy|http> <url>`，stdout 输出单个 JSON（`{ok:true,status,url,html,headers,elapsedMs}` 或 `{ok:false,error:{kind,message}}`），Scrapling 日志走 stderr。`--check` 用于 `ao3r setup` 与服务启动环境检查，输出 `{ok,python,pythonOk,scraplingVersion,browser:{mode,available,path,hint},issues}`。**Scrapling 自带重试在桥接里固定 `retries=1`、`retry_delay=0`**，限频只由 AO3Reader 的 RateLimiter 控制。`AO3R_SCRAPLING_PYTHON` 默认由 `resolveScraplingPython()` 自动推导：优先项目 `.venv/bin/python`（macOS/Linux）或 `.venv\Scripts\python.exe`（Windows），否则 `python3`/`python`。
+
+### 环境检查（Environment Check）与自动安装（Auto Install）
+`ao3r serve` / `npm start` 启动前由 `src/environment.js` 的 `ensureServeEnvironment` 检查：Node ≥ 22、Python ≥ 3.10、桥接脚本存在、Scrapling 已安装、浏览器可用（系统 Chrome 或 bundled Chromium）。缺失项分是否可自动安装：`scrapling_missing` 可自动安装——默认调用 `node scripts/setup-scrapling.js`（跨平台创建 `.venv` 并 `pip install scrapling[fetchers]`）后复查；`AO3R_AUTO_INSTALL=0` 可关闭自动安装只打印修复建议。仍缺失时 WebUI 仍会启动（缓存阅读可用）但抓取依赖未就绪。浏览器缺失只给指引不自动下载；Node/Python 版本不足需用户手动升级。
 
 ### Cloudflare 托管挑战（"Shields are up!"）
 AO3 通过 Cloudflare 对部分网络/客户端返回 403 HTML 挑战页（标题 "Shields are up!"，含 `window._cf_chl_opt` / `Enable JavaScript and cookies to continue`）。纯 HTTP `Fetcher` 无法通过；`StealthyFetcher` 需 `solve_cloudflare=True`（默认开启）自动求解，实测约 18 秒。挑战页会被识别为 `PLATFORM_BLOCKED`（403）或由 `solve_cloudflare` 解决后返回正常页面。

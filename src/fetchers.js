@@ -14,6 +14,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { execFile } from 'node:child_process';
 import { AppError } from './errors.js';
+import { resolveScraplingPython } from './config.js';
 
 const CHALLENGE_PATTERNS = [
   /Just a moment\.\.\./i,
@@ -145,7 +146,7 @@ export function createScraplingFetcher(
   { mode = 'stealthy', execImpl = runExecFile, existsSyncImpl = fs.existsSync } = {},
 ) {
   const scriptPath = config.scraplingScript;
-  const pythonBin = config.scraplingPython || 'python3';
+  const pythonBin = resolveScraplingPython(config);
   const available = () =>
     Boolean(
       scriptPath &&
@@ -155,9 +156,10 @@ export function createScraplingFetcher(
 
   async function fetchWork(url) {
     if (!available()) {
+      const currentPython = resolveScraplingPython(config);
       throw new AppError(
         'SCRAPLING_UNAVAILABLE',
-        `Scrapling runtime not found (python: ${pythonBin}, script: ${scriptPath}). Run "npm run setup".`,
+        `Scrapling runtime not found (python: ${currentPython}, script: ${scriptPath}). Run "npm run setup".`,
       );
     }
     const timeoutMs = config.scraplingTimeoutMs ?? 60000;
@@ -250,11 +252,172 @@ export function createScraplingFetcher(
   return { name: mode, available, pythonBin, scriptPath, fetch: fetchWork };
 }
 
+export async function inspectEnvironment(
+  config,
+  { execImpl = runExecFile, existsSyncImpl = fs.existsSync, nodeVersion = process.versions.node } = {},
+) {
+  const issues = [];
+  const seen = new Set();
+  const addIssue = (issue) => {
+    if (!issue || !issue.code || seen.has(issue.code)) return;
+    seen.add(issue.code);
+    issues.push(issue);
+  };
+
+  const nodeMajor = Number.parseInt(String(nodeVersion).split('.')[0], 10);
+  const node = {
+    ok: Number.isFinite(nodeMajor) && nodeMajor >= 22,
+    version: String(nodeVersion),
+    required: '>=22',
+  };
+  if (!node.ok) {
+    addIssue({
+      code: 'node_version',
+      message: `Node.js ${nodeVersion} 过低，需要 Node.js >= 22`,
+      autoInstallable: false,
+    });
+  }
+
+  const pythonBin = resolveScraplingPython(config);
+  const scriptPath = config.scraplingScript;
+  const scriptOk = Boolean(scriptPath && existsSyncImpl(scriptPath));
+  const script = { ok: scriptOk, path: scriptPath };
+  if (!scriptOk) {
+    addIssue({
+      code: 'bridge_missing',
+      message: `Scrapling 桥接脚本不存在: ${scriptPath}`,
+      autoInstallable: false,
+    });
+  }
+
+  const pythonExists = !path.isAbsolute(pythonBin) || existsSyncImpl(pythonBin);
+  const python = { ok: pythonExists, path: pythonBin, version: null, required: '>=3.10' };
+  const scrapling = { ok: false, version: null };
+  let browser = {
+    ok: false,
+    mode: config.scraplingRealChrome === false ? 'bundled' : 'real_chrome',
+    path: null,
+    hint: null,
+  };
+  if (!pythonExists) {
+    addIssue({
+      code: 'python_missing',
+      message: `Python 解释器不存在: ${pythonBin}（需要 Python >= 3.10）`,
+      autoInstallable: false,
+    });
+  }
+
+  let payload = null;
+  if (pythonExists && scriptOk) {
+    try {
+      const result = await execImpl(pythonBin, [scriptPath, '--check'], {
+        timeout: 15000,
+        maxBuffer: 1024 * 1024,
+        env: buildBridgeEnv(config),
+      });
+      payload = parseBridgeOutput(result.stdout);
+    } catch (error) {
+      if (error?.code === 'ENOENT') {
+        addIssue({
+          code: 'python_missing',
+          message: `Python 解释器不存在: ${pythonBin}（需要 Python >= 3.10）`,
+          autoInstallable: false,
+        });
+      } else {
+        if (error?.stdout) {
+          try {
+            payload = parseBridgeOutput(error.stdout);
+          } catch {
+            payload = null;
+          }
+        }
+        if (!payload) {
+          addIssue({
+            code: 'check_failed',
+            message: `Scrapling 环境检查失败: ${String(error?.stderr || error?.message || error)
+              .trim()
+              .slice(0, 300)}`,
+            autoInstallable: false,
+          });
+        }
+      }
+    }
+  }
+
+  if (payload) {
+    if (typeof payload.python === 'string') python.version = payload.python;
+    if (payload.pythonOk === false) {
+      python.ok = false;
+      addIssue({
+        code: 'python_version',
+        message: `Python ${payload.python || ''} 过低，需要 >= 3.10`,
+        autoInstallable: false,
+      });
+    }
+    if (payload.scraplingVersion) {
+      scrapling.ok = true;
+      scrapling.version = payload.scraplingVersion;
+    } else {
+      scrapling.ok = false;
+      addIssue({
+        code: 'scrapling_missing',
+        message: '当前 Python 环境未安装 Scrapling',
+        autoInstallable: true,
+      });
+    }
+    if (payload.browser && typeof payload.browser === 'object') {
+      browser = {
+        ok: Boolean(payload.browser.available),
+        mode: payload.browser.mode || browser.mode,
+        path: payload.browser.path || null,
+        hint: payload.browser.hint || null,
+      };
+      if (!browser.ok) {
+        addIssue({
+          code: 'browser_missing',
+          message: payload.browser.hint || '未找到可用浏览器（Chrome 或 bundled Chromium）',
+          autoInstallable: false,
+        });
+      }
+    }
+    if (Array.isArray(payload.issues)) {
+      for (const issue of payload.issues) {
+        if (!issue || !issue.code) continue;
+        if (issue.code === 'scrapling_missing') {
+          addIssue({
+            code: 'scrapling_missing',
+            message: issue.message || '当前 Python 环境未安装 Scrapling',
+            autoInstallable: true,
+          });
+        } else if (issue.code === 'python_version') {
+          addIssue({
+            code: 'python_version',
+            message: issue.message || 'Python 版本过低',
+            autoInstallable: false,
+          });
+        } else if (issue.code === 'browser_missing') {
+          addIssue({
+            code: 'browser_missing',
+            message: issue.message || browser.hint || '未找到可用浏览器',
+            autoInstallable: false,
+          });
+        }
+      }
+    }
+  }
+
+  return {
+    ok: issues.length === 0,
+    checks: { node, python, script, scrapling, browser },
+    issues,
+  };
+}
+
 export async function checkScrapling(
   config,
   { execImpl = runExecFile, existsSyncImpl = fs.existsSync } = {},
 ) {
-  const pythonBin = config.scraplingPython || 'python3';
+  const pythonBin = resolveScraplingPython(config);
   const scriptPath = config.scraplingScript;
   if (!scriptPath || !existsSyncImpl(scriptPath)) {
     throw new AppError('SCRAPLING_UNAVAILABLE', `Scrapling bridge script not found: ${scriptPath}`);

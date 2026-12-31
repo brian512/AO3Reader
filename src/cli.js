@@ -3,11 +3,12 @@
  * call it directly. All errors are typed and mapped to stable exit codes.
  */
 import path from 'node:path';
-import { APP_NAME, APP_VERSION, FETCH_MODES } from './config.js';
+import { APP_NAME, APP_VERSION, FETCH_MODES, resolveScraplingPython } from './config.js';
 import { AppError, toAppError } from './errors.js';
 import { parseWorkRef, isValidWorkId } from './url.js';
 import { createRuntime } from './runtime.js';
 import { checkScrapling } from './fetchers.js';
+import { ensureServeEnvironment } from './environment.js';
 import { startServer } from './server.js';
 
 const KNOWN_FLAGS = {
@@ -361,16 +362,25 @@ async function runSetup(positional, flags, io) {
     available: true,
     scraplingVersion: result.scraplingVersion,
     python: result.python,
-    bridgePython: runtime.config.scraplingPython,
+    bridgePython: resolveScraplingPython(runtime.config),
     script: runtime.config.scraplingScript,
   };
+  if (result.browser) {
+    payload.browser = {
+      mode: result.browser.mode,
+      available: Boolean(result.browser.available),
+    };
+  }
   if (format === 'json' || format === 'md') {
     writeOut(io, `${JSON.stringify(payload, null, 2)}\n`);
     return 0;
   }
+  const browserText = result.browser
+    ? `\n浏览器: ${result.browser.mode === 'bundled' ? 'bundled Chromium' : 'Google Chrome'} ${result.browser.available ? '可用' : '缺失'}`
+    : '';
   writeOut(
     io,
-    `Scrapling 可用: v${result.scraplingVersion} · Python ${result.python}\n桥接解释器: ${runtime.config.scraplingPython}\n脚本: ${runtime.config.scraplingScript}\n`,
+    `Scrapling 可用: v${result.scraplingVersion} · Python ${result.python}\n桥接解释器: ${resolveScraplingPython(runtime.config)}\n脚本: ${runtime.config.scraplingScript}${browserText}\n`,
   );
   return 0;
 }
@@ -389,6 +399,11 @@ async function runServe(positional, flags, io) {
     }
   }
   const runtime = getRuntime(flags, io);
+  await ensureServeEnvironment(runtime.config, {
+    env: io.env || process.env,
+    log: (text) => writeOut(io, text),
+    warn: (text) => writeErr(io, text),
+  });
   const { server, url } = await startServer({
     service: runtime.service,
     config: runtime.config,

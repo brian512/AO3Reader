@@ -6,7 +6,7 @@ import { AppError, toAppError } from './errors.js';
 import { parseWorkRef } from './url.js';
 import { parseWorkHtml } from './parser.js';
 import { detectHtmlBlock } from './fetchers.js';
-import { APP_VERSION, FETCH_MODES } from './config.js';
+import { APP_VERSION, FETCH_MODES, resolveScraplingPython } from './config.js';
 
 const FALLBACKABLE = new Set(['SCRAPLING_FAILED']);
 
@@ -162,7 +162,7 @@ export function createService({ config, cache, limiter, fetchers, clock = () => 
       channels: {
         stealthy: {
           available: Boolean(stealthyFetcher?.available?.()),
-          python: config.scraplingPython,
+          python: resolveScraplingPython(config),
           script: config.scraplingScript,
         },
         http: {

@@ -12,13 +12,14 @@
 | WebUI/API | `src/server.js` + `public/` | 本地静态页面、`/api/*` JSON API、CSRF/CSP 防护、安全 Markdown 渲染 |
 | 编排 | `src/service.js` | 缓存命中 → 文件锁 → 限频槽位 → 抓取 → 解析 → 落盘；auto 降级 |
 | 限频 | `src/rate-limit.js` | 跨进程文件锁、持久化最小间隔 6s、429/403 冷却期 |
-| 抓取 | `src/fetchers.js` | Scrapling 桥接通道（stealthy / http）封装、HTML 阻断页识别、错误分类、`checkScrapling` |
-| 抓取桥接 | `scripts/scrapling_fetch.py` | 子进程调用 Scrapling `StealthyFetcher` / `Fetcher`，输出 JSON；`retries=1`；`--check` |
+| 抓取 | `src/fetchers.js` | Scrapling 桥接通道（stealthy / http）封装、HTML 阻断页识别、错误分类、`inspectEnvironment` / `checkScrapling` |
+| 启动环境 | `src/environment.js` | `ao3r serve` 启动前检查 Node/Python/Scrapling/浏览器，缺失时提示并自动运行安装器、复查、打印修复建议 |
+| 抓取桥接 | `scripts/scrapling_fetch.py` | 子进程调用 Scrapling `StealthyFetcher` / `Fetcher`，输出 JSON；`retries=1`；`--check` 环境探测 |
 | 解析 | `src/parser.js` | 轻量 DOM、元数据/章节抽取（含单章 `userstuff` 回退）、HTML→Markdown、错误页识别 |
 | 缓存 | `src/cache.js` | `works/<id>/{meta.json,content.md}` 原子写、列表 |
-| 领域/配置 | `src/url.js` `src/config.js` `src/errors.js` | `/works/<id>` 范围校验、env 配置（最小间隔硬下限 6000）、typed error |
-| 依赖安装 | `scripts/setup-scrapling.sh` | `npm run setup`：项目 `.venv` 安装 `scrapling[fetchers]` |
-| 测试 | `test/` | `node --test`，34 项，合成 fixture 不含真实作品正文 |
+| 领域/配置 | `src/url.js` `src/config.js` `src/errors.js` | `/works/<id>` 范围校验、env 配置（最小间隔硬下限 6000、跨平台 venv Python 推导）、typed error |
+| 依赖安装 | `scripts/setup-scrapling.js` | `npm run setup`：跨平台 Node 脚本创建 `.venv`（macOS/Linux `bin/python`，Windows `Scripts/python.exe`）并安装 `scrapling[fetchers]` |
+| 测试 | `test/` | `node --test`，43 项，合成 fixture 不含真实作品正文 |
 
 ## 架构
 
@@ -29,11 +30,11 @@
 ## 常用命令
 
 ```bash
-node --test                          # 全量测试（当前 34 个）
+node --test                          # 全量测试（当前 43 个）
 npm test                             # 等价
-npm run setup                        # 创建 .venv 并安装 scrapling[fetchers]
-node bin/ao3r.js setup --json        # 检查 Scrapling 运行时（--check 桥接）
-npm start                            # 启动 WebUI: http://127.0.0.1:4173
+npm run setup                        # 跨平台 Node 安装器：创建 .venv 并安装 scrapling[fetchers]
+node bin/ao3r.js setup --json        # 检查 Scrapling 运行时（Python / Scrapling / 浏览器）
+npm start                            # 启动 WebUI；启动前自动做环境检查（缺失时自动安装）
 node bin/ao3r.js read <url|id> --format json --via stealthy   # 默认隐身浏览器通道
 node bin/ao3r.js read <url|id> --format json --via http       # Scrapling TLS impersonation 通道
 node bin/ao3r.js list --json
@@ -47,7 +48,9 @@ AO3R_DATA_DIR=/tmp/ao3r-smoke node bin/ao3r.js ...           # 用临时数据�
 - **不要绕过限频。** `state.json` / `fetch.lock` 是限频正确性的一部分；测试或排查用 `AO3R_DATA_DIR` 指向临时目录，不要删个人数据目录里的状态。最小间隔硬下限 6000 ms 在 `src/config.js` 校验，不能通过 env 调低。
 - **Scrapling 自带重试必须保持关闭。** `scripts/scrapling_fetch.py` 对 `StealthyFetcher.fetch` 与 `Fetcher.get` 都显式传 `retries=1, retry_delay=0`（Scrapling 默认重试 3 次，会在一个限频槽位内发多次请求）；`test/fetchers.test.js` 有静态防回归断言。
 - **AO3 的 403 通常是 Cloudflare 托管挑战（"Shields are up!"）。** 响应 HTML 含 `cf_chl_opt`，纯 HTTP `Fetcher`/`http` 通道拿不到正文；`StealthyFetcher` 需要 `solve_cloudflare=True`（默认 `AO3R_SCRAPLING_SOLVE_CLOUDFLARE=1`）才可通过，实测单次约 18 秒。若 `solve_cloudflare=False`，会返回 403 并被映射为 `PLATFORM_BLOCKED`（退出码 4，进入冷却）。
-- **stealthy 默认用系统 Chrome。** `AO3R_SCRAPLING_REAL_CHROME=1` 使用已安装的 Google Chrome；无 Chrome 时需 `.venv/bin/scrapling install` 下载 bundled Chromium 并设 `AO3R_SCRAPLING_REAL_CHROME=0`，否则报 `browser_unavailable` → `SCRAPLING_FAILED`。`AO3R_SCRAPLING_DISABLE_RESOURCES=1` 屏蔽图片/字体/CSS 等子资源，减少页面额外请求。
+- **服务启动会检查环境并自动安装缺失依赖。** `ao3r serve` 启动前调用 `ensureServeEnvironment`（`src/environment.js`）：检查 Node>=22、Python>=3.10、桥接脚本、Scrapling 与浏览器；若缺 `scrapling_missing` 等可自动安装项，默认自动执行 `node scripts/setup-scrapling.js` 并重新检查；`AO3R_AUTO_INSTALL=0` 关闭自动安装只打印建议；仍缺依赖时 WebUI 仍启动（缓存可用）并在 stderr 打印修复指引。浏览器缺失（`browser_missing`）不自动安装，只给指引。
+- **跨平台（macOS + Windows）硬要求。** 不要用 `sh`/bash 脚本或 POSIX 假设：安装器是 Node 脚本 `scripts/setup-scrapling.js`，`src/environment.js` 用 `process.execPath` 启动它；虚拟环境路径用 `venvPythonPath()`（macOS/Linux `.venv/bin/python`，Windows `.venv\Scripts\python.exe`），Windows 创建 venv 依次尝试 `python` / `py -3` / `python3`；`config.scraplingPython` 默认 `null`（自动解析，用 `resolveScraplingPython(config)`，不要直接读成字符串）；Python 侧同样区分 `chrome.exe` 的 `Program Files` / `Program Files (x86)` / `LOCALAPPDATA` 路径与 `scrapling.exe`。测试里的假解释器用 `process.execPath`（Node）+ JS 脚本，不要写 `#!/bin/sh` shell 脚本。
+- **stealthy 默认用系统 Chrome。** `AO3R_SCRAPLING_REAL_CHROME=1` 使用已安装的 Google Chrome；无 Chrome 时需运行 Scrapling CLI 的 `install` 下载 bundled Chromium 并设 `AO3R_SCRAPLING_REAL_CHROME=0`（macOS/Linux `.venv/bin/scrapling install`；Windows `.venv\Scripts\scrapling.exe install`），否则报 `browser_unavailable` → `SCRAPLING_FAILED`。`AO3R_SCRAPLING_DISABLE_RESOURCES=1` 屏蔽图片/字体/CSS 等子资源，减少页面额外请求。
 - **stealthy 失败会消耗一个槽位再降级。** `--via auto` 下先尝试 stealthy；仅 `SCRAPLING_FAILED`（超时/浏览器启动失败/取页错误）会在重新等待一个完整 `minIntervalMs` 后尝试 http（见 `src/service.js`）。`SCRAPLING_UNAVAILABLE`（Python/Scrapling 缺失，退出码 7）、`RATE_LIMITED`、`PLATFORM_BLOCKED` 永不降级重试。这是有意保守设计。
 - **Node ↔ Python 桥接协议。** Python stdout 只输出单个 JSON（成功 `{ok:true,status,url,html,headers,elapsedMs}`；失败 `{ok:false,error:{kind,message}}`），Scrapling 日志走 stderr；Node 用 `parseBridgeOutput` 容错前置日志行。错误 kind：`unavailable`→`SCRAPLING_UNAVAILABLE`(7)、`argument`→`INVALID_ARGUMENT`(2)、`browser_unavailable`/`timeout`/`fetch_error`→`SCRAPLING_FAILED`(1)。Python 侧同样校验只允许 `https://archiveofourown.org/works/...`。
 - **429/403 绝不自动重试。** `RATE_LIMITED` / `PLATFORM_BLOCKED` 会写入冷却（默认 15 分钟，`Retry-After` 更长时取更长者）；`LOGIN_REQUIRED`/`NOT_FOUND`/`PARSE_ERROR` 不换通道重试。
@@ -67,7 +70,8 @@ AO3R_DATA_DIR=/tmp/ao3r-smoke node bin/ao3r.js ...           # 用临时数据�
 |----------|-------------|
 | `src/parser.js` | `docs/ARCHITECTURE.md` §解析规则与选择器；`CONCEPTS.md`（若新增术语） |
 | `src/rate-limit.js` / `src/service.js` / `src/fetchers.js` | `docs/ARCHITECTURE.md` §数据流、§限频状态机、§错误映射；`README.md` 安全 FAQ |
-| `scripts/scrapling_fetch.py` / `scripts/setup-scrapling.sh` / Scrapling 模式与参数 | `docs/ARCHITECTURE.md` §抓取桥接协议与配置表；`README.md` 技术栈/配置项/安全 FAQ；`CONCEPTS.md`「抓取通道」 |
+| `src/environment.js` / `scripts/setup-scrapling.js` / 启动环境检查 | `docs/ARCHITECTURE.md` §启动环境检查与 §配置表；`README.md` 快速开始/安全 FAQ；本文件「已知坑」 |
+| `scripts/scrapling_fetch.py` / Scrapling 模式与参数 | `docs/ARCHITECTURE.md` §抓取桥接协议与配置表；`README.md` 技术栈/配置项/安全 FAQ；`CONCEPTS.md`「抓取通道」 |
 | `src/cache.js` / 缓存 schema（`meta.json` 字段） | `docs/ARCHITECTURE.md` §存储布局与字段表；`CONCEPTS.md`（如「正文」「元数据」口径变化） |
 | `src/server.js` / `public/*` | `docs/ARCHITECTURE.md` §Web API 表与 §WebUI 安全；`README.md` 安全 FAQ |
 | `src/cli.js` / `bin/ao3r.js` / 退出码 | `README.md` 快速开始；`docs/ARCHITECTURE.md` §CLI 表与退出码；本文件「常用命令」 |

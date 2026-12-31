@@ -11,6 +11,7 @@ place that decides when another request is allowed.
 """
 import json
 import os
+import shutil
 import sys
 import time
 from urllib.parse import urlparse
@@ -42,28 +43,138 @@ def env_int(name, default, minimum=1):
     return max(minimum, value)
 
 
-def check():
-    try:
-        import scrapling
-        from scrapling.fetchers import Fetcher, StealthyFetcher  # noqa: F401
+def scrapling_cli_path():
+    bin_dir = os.path.dirname(sys.executable)
+    return os.path.join(bin_dir, "scrapling.exe" if os.name == "nt" else "scrapling")
 
-        emit(
+
+def detect_browser():
+    real_chrome = env_bool("AO3R_SCRAPLING_REAL_CHROME", True)
+    mode = "real_chrome" if real_chrome else "bundled"
+    scrapling_cli = scrapling_cli_path()
+    custom = os.environ.get("SCRAPLING_EXECUTABLE_PATH")
+    if custom and os.path.exists(custom):
+        return {"mode": mode, "available": True, "path": custom}
+
+    if real_chrome:
+        candidates = []
+        if sys.platform == "darwin":
+            candidates.extend(
+                [
+                    "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+                    os.path.expanduser(
+                        "~/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
+                    ),
+                ]
+            )
+        elif sys.platform.startswith("linux"):
+            candidates.extend(
+                [
+                    "/usr/bin/google-chrome",
+                    "/usr/bin/google-chrome-stable",
+                    "/usr/bin/chromium",
+                    "/usr/bin/chromium-browser",
+                    "/snap/bin/chromium",
+                ]
+            )
+        elif sys.platform.startswith("win"):
+            program_files = os.environ.get("PROGRAMFILES", r"C:\Program Files")
+            program_files_x86 = os.environ.get("PROGRAMFILES(X86)", r"C:\Program Files (x86)")
+            local_app_data = os.environ.get("LOCALAPPDATA", "")
+            candidates.extend(
+                [
+                    os.path.join(program_files, "Google", "Chrome", "Application", "chrome.exe"),
+                    os.path.join(program_files_x86, "Google", "Chrome", "Application", "chrome.exe"),
+                ]
+            )
+            if local_app_data:
+                candidates.append(
+                    os.path.join(local_app_data, "Google", "Chrome", "Application", "chrome.exe")
+                )
+        for name in ("google-chrome", "google-chrome-stable", "chromium", "chromium-browser"):
+            found = shutil.which(name)
+            if found:
+                candidates.append(found)
+        for candidate in candidates:
+            if candidate and os.path.exists(candidate):
+                return {"mode": mode, "available": True, "path": candidate}
+        return {
+            "mode": mode,
+            "available": False,
+            "path": None,
+            "hint": f"未找到 Google Chrome。请安装 Chrome，或设置 AO3R_SCRAPLING_REAL_CHROME=0 并运行 {scrapling_cli} install 使用 bundled Chromium。",
+        }
+
+    try:
+        from patchright.sync_api import sync_playwright
+
+        with sync_playwright() as playwright:
+            executable = playwright.chromium.executable_path
+        if executable and os.path.exists(executable):
+            return {"mode": mode, "available": True, "path": executable}
+        return {
+            "mode": mode,
+            "available": False,
+            "path": executable,
+            "hint": f"Bundled Chromium 未安装。请运行 {scrapling_cli} install，或设置 AO3R_SCRAPLING_REAL_CHROME=1 使用系统 Chrome。",
+        }
+    except Exception as error:
+        return {
+            "mode": mode,
+            "available": False,
+            "path": None,
+            "hint": f"无法检测 bundled Chromium（{type(error).__name__}: {error}）。请运行 {scrapling_cli} install，或设置 AO3R_SCRAPLING_REAL_CHROME=1。",
+        }
+
+
+def check():
+    issues = []
+    python_version = sys.version.split()[0]
+    python_ok = sys.version_info >= (3, 10)
+    if not python_ok:
+        issues.append(
             {
-                "ok": True,
-                "scraplingVersion": getattr(scrapling, "__version__", None),
-                "python": sys.version.split()[0],
+                "code": "python_version",
+                "message": f"Python >= 3.10 is required, got {python_version}",
             }
         )
-    except Exception as error:  # pragma: no cover - depends on environment
-        emit(
+    scrapling_version = None
+    if python_ok:
+        try:
+            import scrapling
+            from scrapling.fetchers import Fetcher, StealthyFetcher  # noqa: F401
+
+            scrapling_version = getattr(scrapling, "__version__", None)
+        except Exception as error:
+            issues.append(
+                {
+                    "code": "scrapling_missing",
+                    "message": f"Scrapling is not installed: {type(error).__name__}: {error}",
+                }
+            )
+    browser = detect_browser()
+    if not browser.get("available"):
+        issues.append(
             {
-                "ok": False,
-                "error": {
-                    "kind": "unavailable",
-                    "message": f"{type(error).__name__}: {error}",
-                },
+                "code": "browser_missing",
+                "message": browser.get("hint") or "No usable browser found",
             }
         )
+    ok = len(issues) == 0
+    payload = {
+        "ok": ok,
+        "python": python_version,
+        "pythonOk": python_ok,
+        "scraplingVersion": scrapling_version,
+        "browser": browser,
+        "issues": issues,
+    }
+    if not ok:
+        payload["error"] = {
+            "kind": "unavailable",
+            "message": "; ".join(str(issue.get("message")) for issue in issues),
+        }
+    emit(payload)
 
 
 def classify_exception(error):

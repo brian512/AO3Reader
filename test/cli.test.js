@@ -115,17 +115,16 @@ test('CLI returns typed JSON errors and stable exit codes', async (t) => {
 test('CLI setup checks the Scrapling bridge runtime', async (t) => {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'ao3r-setup-'));
   t.after(() => fs.rm(dir, { recursive: true, force: true }));
-  const fakeScript = path.join(dir, 'scrapling_fetch.py');
-  await fs.writeFile(fakeScript, '# bridge placeholder\n');
-  const fakePython = path.join(dir, 'fake-python');
+  // Cross-platform fake interpreter: use Node itself to run a small JS script
+  // that prints the --check JSON, so no /bin/sh or shebang is needed.
+  const fakeScript = path.join(dir, 'fake-bridge.js');
   await fs.writeFile(
-    fakePython,
-    '#!/bin/sh\nprintf \'%s\\n\' \'{"ok":true,"scraplingVersion":"0.5.4","python":"3.11.15"}\'\n',
-    { mode: 0o755 },
+    fakeScript,
+    'process.stdout.write(JSON.stringify({ok:true,scraplingVersion:"0.5.4",python:"3.11.15",browser:{mode:"real_chrome",available:true},issues:[]})+"\\n");\n',
   );
   const env = {
     AO3R_DATA_DIR: path.join(dir, 'data'),
-    AO3R_SCRAPLING_PYTHON: fakePython,
+    AO3R_SCRAPLING_PYTHON: process.execPath,
     AO3R_SCRAPLING_SCRIPT: fakeScript,
   };
 
@@ -135,7 +134,7 @@ test('CLI setup checks the Scrapling bridge runtime', async (t) => {
   assert.equal(okOut.ok, true);
   assert.equal(okOut.available, true);
   assert.equal(okOut.scraplingVersion, '0.5.4');
-  assert.equal(okOut.bridgePython, fakePython);
+  assert.equal(okOut.bridgePython, process.execPath);
   assert.equal(okOut.script, fakeScript);
 
   const missingIo = makeIo({ ...env, AO3R_SCRAPLING_PYTHON: path.join(dir, 'no-such-python') });

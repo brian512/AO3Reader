@@ -5,7 +5,26 @@ audience: ai-agent
 ---
 # 架构与数据流（agent 速览）
 
-**代码真源：** `src/service.js`（编排）、`src/rate-limit.js`（限频/锁）、`src/fetchers.js`（Scrapling 通道封装与错误分类）、`scripts/scrapling_fetch.py`（Scrapling 子进程桥接）、`src/parser.js`（AO3 解析）、`src/cache.js`（存储）、`src/server.js` + `public/`（WebUI/API）、`src/cli.js`（CLI）、`src/url.js` / `src/config.js` / `src/errors.js`（领域/配置/错误）、`scripts/setup-scrapling.sh`（`.venv` 依赖安装）。文档是导航图，如果与代码不一致以代码为准并更新本文。
+**代码真源：** `src/service.js`（编排）、`src/rate-limit.js`（限频/锁）、`src/fetchers.js`（Scrapling 通道封装与错误分类）、`src/environment.js`（启动环境检查/自动安装）、`scripts/scrapling_fetch.py`（Scrapling 子进程桥接）、`src/parser.js`（AO3 解析）、`src/cache.js`（存储）、`src/server.js` + `public/`（WebUI/API）、`src/cli.js`（CLI）、`src/url.js` / `src/config.js` / `src/errors.js`（领域/配置/错误）、`scripts/setup-scrapling.js`（跨平台 `.venv` 依赖安装）。文档是导航图，如果与代码不一致以代码为准并更新本文。
+
+### 启动环境检查与自动安装（`ao3r serve` / `npm start`）
+
+```mermaid
+flowchart TD
+  START[ao3r serve] --> RUNTIME[loadConfig + createRuntime]
+  RUNTIME --> CHECK[ensureServeEnvironment<br/>inspectEnvironment: Node/Python/script/Scrapling/browser]
+  CHECK -->|ok| SERVE[startServer WebUI]
+  CHECK -->|缺失且可自动安装 且 AO3R_AUTO_INSTALL!=0| INSTALL[runSetupInstaller<br/>node scripts/setup-scrapling.js]
+  INSTALL --> RECHECK[重新 inspectEnvironment]
+  RECHECK -->|ok| SERVE
+  RECHECK -->|仍失败| GUIDE[打印修复建议]
+  CHECK -->|缺失/AO3R_AUTO_INSTALL=0| GUIDE
+  GUIDE --> SERVE
+```
+
+- 检查项与问题码：`node_version`（Node < 22）、`python_missing`/`python_version`（Python 缺失或 < 3.10）、`bridge_missing`（`scripts/scrapling_fetch.py` 不存在）、`scrapling_missing`（Scrapling 未安装，`autoInstallable: true`）、`browser_missing`（系统 Chrome 或 bundled Chromium 不可用，不自动安装只给指引）、`check_failed`。
+- 默认自动安装：仅 `scrapling_missing` 触发 `node scripts/setup-scrapling.js`（跨平台创建 `.venv` 并 `pip install "scrapling[fetchers]"`）；安装后重新检查。若仍失败或 `AO3R_AUTO_INSTALL=0`，打印每项 `guidanceForIssue` 建议，WebUI 仍启动（读取本地缓存可用，抓取依赖未就绪）。
+- 跨平台：`venvPythonPath()` 返回 macOS/Linux 的 `.venv/bin/python` 或 Windows 的 `.venv\Scripts\python.exe`；`resolveScraplingPython(config)` 自动解析（`config.scraplingPython` 默认 `null`，显式 env 优先）；安装器用 Node 执行，不依赖 `/bin/sh`；Windows 创建 venv 依次尝试 `python`、`py -3`、`python3`；Python 侧按平台探测 Chrome 路径（含 `Program Files` / `Program Files (x86)` / `LOCALAPPDATA`）。
 
 ## 一、端到端脑图
 
@@ -85,14 +104,15 @@ stateDiagram-v2
 | 文件 | 关键导出 / 职责 |
 |------|----------------|
 | `src/url.js` | `parseWorkRef(input)`：数字 id、`/works/<id>`、`/works/<id>/chapters/<cid>` 或 `https://archiveofourown.org/...`；白名单域名；拒绝 `/works/search`、`/tags/...`、`/downloads/` 等；输出 `{workId, sourceUrl, canonicalUrl}` |
-| `src/config.js` | `loadConfig(env)`：默认值、`AO3R_MIN_INTERVAL_MS >= 6000` 校验、Scrapling 解释器/脚本路径、超时、headless/realChrome/disableResources/solveCloudflare/impersonate/proxy/userAgent、端口 |
+| `src/config.js` | `loadConfig(env)`：默认值、`AO3R_MIN_INTERVAL_MS >= 6000` 校验、Scrapling 解释器（`scraplingPython` 默认 `null`，由 `resolveScraplingPython` 自动选 `.venv/bin/python` 或 `.venv\Scripts\python.exe`，否则 `python3`/`python`）、`venvPythonPath(root, platform)`、脚本路径、超时、headless/realChrome/disableResources/solveCloudflare/impersonate/proxy/userAgent、端口 |
 | `src/errors.js` | `AppError(code, message, {retryAtMs, retryAfterMs, details})`、`toAppError`、退出码/HTTP 状态映射、`toResponseJSON()`；错误码含 `SCRAPLING_UNAVAILABLE`(7)、`SCRAPLING_FAILED`(1) |
 | `src/parser.js` | `parseHtml`、`parseWorkHtml(html,{workId})`、`htmlToMarkdown`、`textOf`、`findAll/findFirst`；错误页检测 |
 | `src/cache.js` | `createCache(dataDir)` → `get/save/list/has/dirFor`；临时文件 + rename 原子写 |
 | `src/rate-limit.js` | `RateLimiter`：`withLock`, `waitForSlot`, `recordOutcome`, `status` |
-| `src/fetchers.js` | `createScraplingFetcher(config,{mode:'stealthy'\|'http',execImpl,existsSyncImpl})`：检查桥接脚本/解释器是否存在，子进程调用 `<python> <script> <mode> <canonicalUrl>`，解析 JSON、映射 status/challenge/robot 与错误 kind；`checkScrapling(config,{...})` 执行 `--check`；`detectHtmlBlock`、`parseRetryAfter`、`parseBridgeOutput` |
-| `scripts/scrapling_fetch.py` | 子进程桥接：`StealthyFetcher.fetch`（`headless`, `real_chrome`, `timeout` ms, `retries=1`, `retry_delay=0`, `disable_resources`, `solve_cloudflare`, 可选 `proxy`/`extra_headers`）或 `Fetcher.get`（`timeout` s, `retries=1`, `retry_delay=0`, `impersonate`, `stealthy_headers=True`, 可选 `proxy`/`headers`）；stdout 单个 JSON，日志走 stderr；校验 URL 仅允许 AO3 `/works/` |
-| `scripts/setup-scrapling.sh` | `npm run setup`：`python3 -m venv .venv` + `.venv/bin/pip install "scrapling[fetchers]"` |
+| `src/environment.js` | `ensureServeEnvironment(config,{env,log,warn,inspect,autoInstall,runInstall})`：启动环境检查、缺失项提示、自动运行安装器并复查、打印修复建议（不阻断 WebUI 启动）；`runSetupInstaller` 用 `process.execPath` 跨平台执行 `scripts/setup-scrapling.js`；`formatEnvironmentSummary`、`guidanceForIssue` |
+| `src/fetchers.js` | `createScraplingFetcher(config,{mode:'stealthy'\|'http',execImpl,existsSyncImpl})`：检查桥接脚本/解释器是否存在，子进程调用 `<python> <script> <mode> <canonicalUrl>`，解析 JSON、映射 status/challenge/robot 与错误 kind；`inspectEnvironment(config,{execImpl,existsSyncImpl,nodeVersion})` 返回 `{ok,checks,issues}`；`checkScrapling(config,{...})` 执行 `--check`；`detectHtmlBlock`、`parseRetryAfter`、`parseBridgeOutput` |
+| `scripts/scrapling_fetch.py` | 子进程桥接：`StealthyFetcher.fetch`（`headless`, `real_chrome`, `timeout` ms, `retries=1`, `retry_delay=0`, `disable_resources`, `solve_cloudflare`, 可选 `proxy`/`extra_headers`）或 `Fetcher.get`（`timeout` s, `retries=1`, `retry_delay=0`, `impersonate`, `stealthy_headers=True`, 可选 `proxy`/`headers`）；`--check` 输出 Python/Scrapling/浏览器状态；stdout 单个 JSON，日志走 stderr；校验 URL 仅允许 AO3 `/works/` |
+| `scripts/setup-scrapling.js` | 跨平台 Node 安装器（`npm run setup`）：检测/创建 `.venv`（Windows `Scripts\python.exe`，macOS/Linux `bin/python`；Windows 尝试 `python`/`py -3`/`python3`），执行 `pip install --upgrade pip` 与 `pip install "scrapling[fetchers]"` |
 | `src/service.js` | `createService({config,cache,limiter,fetchers,clock,logger})` → `ensureWork/getWork/listWorks/readContent/status`；通道列表 `stealthy`/`http`；降级仅对 `SCRAPLING_FAILED` |
 | `src/runtime.js` | `createRuntime(env, overrides)` 装配 config/cache/limiter/fetchers/service |
 | `src/server.js` | `createServer({service,publicDir})`、`startServer({service,config,port,host})` |
@@ -105,8 +125,9 @@ stateDiagram-v2
 - 成功 stdout：`{ok:true,status,url,html,headers:{retry-after?,content-type?,location?},elapsedMs}`。
 - 失败 stdout：`{ok:false,error:{kind,message}}`；`kind ∈ unavailable | argument | browser_unavailable | timeout | fetch_error`。
 - Node 侧子进程超时为 `scraplingTimeoutMs + 15000`；Python 侧 `StealthyFetcher` 的 timeout 用毫秒、`Fetcher` 用秒。
-- Scrapling 日志走 stderr；Node `parseBridgeOutput` 仍容错前置日志行。`--check` 输出 `{ok:true,scraplingVersion,python}` 或 `{ok:false,error}`。
+- Scrapling 日志走 stderr；Node `parseBridgeOutput` 仍容错前置日志行。`--check` 输出 `{ok,python,pythonOk,scraplingVersion,browser:{mode,available,path,hint},issues:[{code,message}]}`，失败时附带 `error:{kind:'unavailable',message}`；问题码 `python_version` / `scrapling_missing` / `browser_missing`。
 - 默认 `solve_cloudflare=True`：AO3 在风控网络返回 403 Cloudflare 托管挑战（"Shields are up!"，含 `_cf_chl_opt`），StealthyFetcher 求解后返回正常作品页（实测约 18 秒）；纯 `Fetcher`（http 模式）在挑战下返回 403 → `PLATFORM_BLOCKED`。
+- 浏览器探测（Python `detect_browser`）：`AO3R_SCRAPLING_REAL_CHROME=1` 检查 macOS Chrome app、Linux `google-chrome`/`chromium`、Windows `Program Files`/`Program Files (x86)`/`LOCALAPPDATA` 下的 `chrome.exe` 及 `PATH`；`=0` 时通过 patchright 获取 bundled Chromium 可执行路径。缺失时返回 `browser.hint` 给启动检查/`ao3r setup`。
 
 ## 四、存储布局与数据 schema
 
@@ -179,8 +200,8 @@ stateDiagram-v2
 | `ao3r show <id\|url>` | 只读元数据（不含正文） | 非 TTY 默认 `json` |
 | `ao3r cat <id\|url>` | 输出 `content.md` | 默认 `md`；`--json` 输出 `{ok,workId,content}` |
 | `ao3r status` | 数据目录、作品数、限频状态、通道可用性 | `channels.stealthy{python,script,available}` / `channels.http`；不含敏感信息 |
-| `ao3r serve` | 启动 WebUI | `--port`、`--host` |
-| `ao3r setup` | 检查 Scrapling 运行时（调用桥接 `--check`） | 成功输出 `{ok:true,available:true,scraplingVersion,python,bridgePython,script}`；缺失抛 `SCRAPLING_UNAVAILABLE`(7) |
+| `ao3r serve` | 启动 WebUI | 启动前执行 `ensureServeEnvironment` 环境检查 + 缺失自动安装；`--port`、`--host` |
+| `ao3r setup` | 检查 Scrapling 运行时（调用桥接 `--check`） | 成功输出 `{ok:true,available:true,scraplingVersion,python,bridgePython,script,browser?}`；缺失抛 `SCRAPLING_UNAVAILABLE`(7) |
 
 - 全局：`--data-dir <dir>`、`-f/--format`、`--json`、`-h/--help`、`--version`。
 - 成功 JSON 形状：`{ok:true, ...}`；错误写到 **stderr**：`{"ok":false,"error":{"code","message","retryAt?","retryAfterSeconds?","details?"}}`，退出码：
@@ -200,7 +221,7 @@ WebUI 防护：默认只绑定 `127.0.0.1`；POST 要求 JSON Content-Type（否
 
 ## 八、配置表（`src/config.js`）
 
-见 `README.md` 配置项表；实现要点：`AO3R_MIN_INTERVAL_MS` 最小 6000（低于直接 `CONFIG_ERROR`），`AO3R_FETCH_MODE` 仅 `auto|stealthy|http`，`AO3R_PORT` 0–65535，`AO3R_SCRAPLING_TIMEOUT_MS` 5000–300000；布尔变量接受 `1/0/true/false/yes/no/on/off`，非法值 `CONFIG_ERROR`；默认解释器为项目 `.venv/bin/python`（存在时）否则 `python3`；默认 `solve_cloudflare=true`、`real_chrome=true`、`headless=true`、`disable_resources=true`、`impersonate=chrome`。`loadConfig` 抛 `AppError('CONFIG_ERROR')`。
+见 `README.md` 配置项表；实现要点：`AO3R_MIN_INTERVAL_MS` 最小 6000（低于直接 `CONFIG_ERROR`），`AO3R_FETCH_MODE` 仅 `auto|stealthy|http`，`AO3R_PORT` 0–65535，`AO3R_SCRAPLING_TIMEOUT_MS` 5000–300000；布尔变量接受 `1/0/true/false/yes/no/on/off`，非法值 `CONFIG_ERROR`；`AO3R_SCRAPLING_PYTHON` 默认 `null` 自动解析（项目 `.venv` 解释器存在时优先，否则 `python3`（POSIX）/`python`（Windows））；`AO3R_AUTO_INSTALL` 默认 `1`（`0` 关闭启动自动安装）；默认 `solve_cloudflare=true`、`real_chrome=true`、`headless=true`、`disable_resources=true`、`impersonate=chrome`。`loadConfig` 抛 `AppError('CONFIG_ERROR')`。
 
 ## 九、测试地图
 
@@ -210,12 +231,13 @@ WebUI 防护：默认只绑定 `127.0.0.1`；POST 要求 JSON Content-Type（否
 | `test/parser.test.js` | DOM 解析、实体、元数据、章节 Markdown、单章（含 `userstuff` 无 `module`）回退、restricted/not found/adult/robot 识别 |
 | `test/rate-limit.test.js` | 6s 间隔持久化、冷却 `Retry-After`、`PLATFORM_BLOCKED`、并发锁串行、陈旧锁清理 |
 | `test/fetchers.test.js` | HTML 阻断页检测、Scrapling 桥接脚本静态断言（两处 `retries=1`、AO3 host 校验）、stealthy/http 命令参数与 env、status 429/403/404/5xx/challenge/robot 映射、错误 kind 分类、spawn ENOENT、超时、`--check` |
+| `test/environment.test.js` | `inspectEnvironment`（通过/缺失 Scrapling/浏览器/旧 Node/缺 Python/坏输出/Python 过旧）、`ensureServeEnvironment`（通过/自动安装并复查/`AO3R_AUTO_INSTALL=0`/安装失败）、安装器与脚本跨平台静态断言（Windows `Scripts`/`python.exe`/`scrapling.exe`/`py -3`、无 `/bin/sh`、无 `spawn('sh')`） |
 | `test/service.test.js` | 缓存命中不请求、refresh 等待、auto 降级（仅 `SCRAPLING_FAILED`）重新排队、`SCRAPLING_UNAVAILABLE` 不降级、限频冷却不降级、解析级错误不重试 |
 | `test/cache.test.js` | 原子保存/读取/列表、损坏缓存报告与列表跳过 |
 | `test/server.test.js` | 静态资源、CSP、API CRUD、缓存、CSRF/Content-Type 校验、404/400、status channels |
 | `test/cli.test.js` | 缓存读取 JSON/Markdown、typed error 退出码、冷却快速失败、`setup` 检查成功/缺失 |
 | `test/markdown.test.js` | XSS 转义、javascript 链接拦截、块级/行内渲染与表格 |
-| `test/config.test.js` | 默认值、env 解析（Scrapling 布尔/数值/路径）、非法配置拒绝 |
+| `test/config.test.js` | 默认值、env 解析（Scrapling 布尔/数值/路径）、非法配置拒绝、macOS/Linux/Windows venv Python 路径 |
 
 ## 延伸阅读
 

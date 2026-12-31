@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import path from 'node:path';
-import { loadConfig, HARD_MIN_INTERVAL_MS, DEFAULT_SCRAPLING_TIMEOUT_MS } from '../src/config.js';
+import { loadConfig, HARD_MIN_INTERVAL_MS, DEFAULT_SCRAPLING_TIMEOUT_MS, resolveScraplingPython, venvPythonPath } from '../src/config.js';
 
 test('config defaults and env parsing', () => {
   const config = loadConfig({ AO3R_DATA_DIR: '/tmp/ao3r-config-test' });
@@ -11,7 +11,8 @@ test('config defaults and env parsing', () => {
   assert.equal(config.dataDir, path.resolve('/tmp/ao3r-config-test'));
   assert.equal(config.scraplingTimeoutMs, DEFAULT_SCRAPLING_TIMEOUT_MS);
   assert.match(config.scraplingScript, /scripts[\\/]scrapling_fetch\.py$/);
-  assert.equal(typeof config.scraplingPython, 'string');
+  assert.equal(config.scraplingPython, null);
+  assert.equal(typeof resolveScraplingPython(config), 'string');
   assert.equal(config.scraplingHeadless, true);
   assert.equal(config.scraplingRealChrome, true);
   assert.equal(config.scraplingDisableResources, true);
@@ -49,6 +50,12 @@ test('config defaults and env parsing', () => {
   assert.equal(tuned.scraplingImpersonate, 'safari');
   assert.equal(tuned.scraplingProxy, 'http://127.0.0.1:7890');
   assert.equal(tuned.scraplingUserAgent, 'AO3Reader/test');
+});
+
+test('venv python path resolves per platform (macOS/Linux vs Windows)', () => {
+  assert.ok(venvPythonPath('/repo', 'darwin').endsWith(path.join('.venv', 'bin', 'python')));
+  assert.ok(venvPythonPath('/repo', 'linux').endsWith(path.join('.venv', 'bin', 'python')));
+  assert.ok(venvPythonPath('/repo', 'win32').endsWith(path.join('.venv', 'Scripts', 'python.exe')));
 });
 
 test('config rejects unsafe or invalid values', () => {

@@ -41,6 +41,7 @@ audience: ai-agent + maintainer
 实施后修订（2026-12-31）：
 - 初版抓取曾评估并采用 OpenCLI 浏览器桥接（`opencli browser`）与 Node HTTP/2 直连，解决了 adapter surface `Navigation rejected.` 与 HTTP/1.1 挂起超时问题；解析器补充单章作品 `#chapters > div.userstuff` 回退。
 - **再次按用户要求改为 Scrapling 实现抓取**：移除 OpenCLI 适配器与 Node HTTP/2 通道，改为 Python 桥接 `scripts/scrapling_fetch.py` 调用 Scrapling 0.5.4（项目 `.venv`）。主通道 `stealthy` = `StealthyFetcher.fetch`（真实 Chrome + `solve_cloudflare=True`，解决 AO3 的 Cloudflare 托管挑战 "Shields are up!" 403 / `cf_chl_opt`）；备选 `http` = `Fetcher.get`（curl_cffi TLS 伪装，挑战下返回 403）。Scrapling 自带 `retries` 在桥接中固定为 1，限频仍由 AO3Reader RateLimiter 唯一控制。详见 `docs/solutions/integration-issues/scrapling-ao3-fetch.md` 与 `docs/ARCHITECTURE.md`。
+- **服务启动环境检查 + 自动安装 + macOS/Windows 兼容**：`ao3r serve` 启动前检查 Node/Python/Scrapling/浏览器，缺 Scrapling 时自动运行跨平台 Node 安装器 `scripts/setup-scrapling.js`（Windows `.venv\Scripts\python.exe` / `py -3`，macOS/Linux `.venv/bin/python` / `python3`），失败或缺浏览器时打印修复建议（`AO3R_AUTO_INSTALL=0` 可关闭自动安装）；WebUI 仍启动，缓存可读。
 
 ## 范围边界（非目标）
 

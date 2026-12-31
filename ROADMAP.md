@@ -20,16 +20,17 @@ audience: ai-agent
 | 本地内容缓存（`meta.json` + `content.md`，原子写，命中不发请求） | done | `src/cache.js`、`~/.ao3reader/works/<id>/` |
 | 跨进程限频器（文件锁、≥6s 持久化间隔、429/403 冷却、无自动重试） | done | `src/rate-limit.js`、`test/rate-limit.test.js` |
 | 抓取编排与 auto 安全降级（stealthy → 重新排队 → http） | done | `src/service.js`、`test/service.test.js` |
-| Scrapling 抓取集成（Python 桥接 + stealthy/http 两模式） | done | `src/fetchers.js`、`scripts/scrapling_fetch.py`、`scripts/setup-scrapling.sh`；Scrapling 0.5.4 安装在 `.venv`；`retries=1` 硬关闭；stealthy + `solve_cloudflare=true` 已实机抓取作品 85531666 成功（约 18.6s，`fetchedVia: stealthy`） |
+| Scrapling 抓取集成（Python 桥接 + stealthy/http 两模式） | done | `src/fetchers.js`、`scripts/scrapling_fetch.py`、`scripts/setup-scrapling.js`；Scrapling 0.5.4 安装在 `.venv`；`retries=1` 硬关闭；stealthy + `solve_cloudflare=true` 已实机抓取作品 85531666 成功（约 18.6s，`fetchedVia: stealthy`） |
+| 启动环境检查与自动安装（Node/Python/Scrapling/浏览器）+ macOS/Windows 兼容 | done | `src/environment.js`、`scripts/setup-scrapling.js`、`scripts/scrapling_fetch.py` 平台探测；`server` 启动前检查、缺失自动安装并复查、失败给指引仍启动 WebUI；`AO3R_AUTO_INSTALL=0` 可关闭自动安装 |
 | AO3 解析器（元数据、全部章节、HTML→Markdown、错误页识别、单章 `userstuff` 回退） | done | `src/parser.js`、`test/parser.test.js`；已用真实页面（临时）校验多章与单章结构 |
 | CLI `ao3r`（read/list/show/cat/status/serve/setup，JSON 契约 + 退出码） | done | `bin/ao3r.js`、`src/cli.js`、`test/cli.test.js`；`setup` 检查 Scrapling 运行时 |
 | 本地 WebUI（书架、阅读器、缓存/刷新、复制/下载 Markdown、限频状态） | done | `src/server.js`、`public/`、`test/server.test.js`；已 headless 截图核对 |
-| 测试套件（34 项，`node --test`） | done | `test/*.test.js`、`test/fixtures/work.html`（合成） |
+| 测试套件（43 项，`node --test`） | done | `test/*.test.js`、`test/fixtures/work.html`（合成） |
 | 文档规范（四份根文档 + ARCHITECTURE + brainstorm/plan/solution） | done | `AGENTS.md`、`README.md`、`ROADMAP.md`、`CONCEPTS.md`、`docs/` |
 
 ## 当前状态
 
-本地可用：Node CLI/WebUI + Python Scrapling 0.5.4（`.venv`）通过 34 项自动化测试；Scrapling `StealthyFetcher` + `solve_cloudflare=true` 已实机抓取作品 85531666 并解析成功（`--via stealthy`，未降级）。AO3 当前对出口 IP 返回 Cloudflare 托管挑战（403 "Shields are up!" / `cf_chl_opt`）；stealthy 通道可自动求解通过，Scrapling `http` 通道在挑战下返回 403 并进入冷却。OpenCLI 集成已移除。
+本地可用：Node CLI/WebUI + Python Scrapling 0.5.4（`.venv`）通过 43 项自动化测试；Scrapling `StealthyFetcher` + `solve_cloudflare=true` 已实机抓取作品 85531666 并解析成功（`--via stealthy`，未降级）。AO3 当前对出口 IP 返回 Cloudflare 托管挑战（403 "Shields are up!" / `cf_chl_opt`）；stealthy 通道可自动求解通过，Scrapling `http` 通道在挑战下返回 403 并进入冷却。OpenCLI 集成已移除。服务启动前自动做环境检查（Node/Python/Scrapling/Chrome），缺少 Scrapling 时自动运行跨平台安装器（macOS/Windows/Linux 兼容）。
 
 ## 待办
 
