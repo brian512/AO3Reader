@@ -33,7 +33,7 @@ audience: ai-agent
 - [x] `src/service.js`：缓存命中不触碰限频器；锁内复查；auto 降级仅对 `OPENCLI_UNAVAILABLE/OPENCLI_FAILED` 且重新 `waitForSlot`；429/403/解析错误不降级。
 - [x] `src/cli.js` + `bin/ao3r.js`：命令、格式、错误输出、退出码、`serve`/`setup`。
 - [x] `src/server.js` + `public/{index.html,style.css,app.js,markdown.js,favicon.svg}`：WebUI 与 API。
-- [x] 测试：10 个测试文件共 30 项，全部通过（`node --test`，当前机器 Node v24.18.1）。
+- [x] 测试：11 个测试文件共 32 项，全部通过（`node --test`，当前机器 Node v24.18.1）。
 - [x] `npm run setup` 安装适配器到 `~/.opencli/clis/ao3/page.js`；`opencli validate ao3` → PASS（1 command，0 errors / 0 warnings）。
 - [x] 真实低频验证：`AO3R_DATA_DIR=/tmp/ao3r-live node bin/ao3r.js read 62407186 --via http --format json` 成功（元数据 9 章 / 9965 words / 19384 字符正文），重复读取命中缓存不发请求；`status` 显示限频等待。
 - [x] UI 验证：本地 serve + headless Chrome 截图核对书架/阅读器/表格/状态胶囊，随后清理临时目录与截图。
@@ -43,7 +43,7 @@ audience: ai-agent
 
 | 检查 | 命令 | 结果 |
 |------|------|------|
-| 单元/集成测试 | `node --test` | 30 pass / 0 fail |
+| 单元/集成测试 | `node --test` | 32 pass / 0 fail |
 | 适配器校验 | `opencli validate ao3` | PASS |
 | 适配器安装幂等 | `node scripts/install-adapter.js` 两次 | 第一次 changed，第二次 up to date |
 | opencli 桥接不可用分类 | `createOpencliFetcher` 真实调用 | `OPENCLI_UNAVAILABLE` (exit 7)，消息 "OpenCLI browser bridge is not connected" |
@@ -51,7 +51,15 @@ audience: ai-agent
 | 缓存命中 | 再次 `ao3r read 62407186` | `fromCache:true`、`fetchedVia:"cache"`，无请求 |
 | WebUI 渲染 | headless Chrome 截图 | 书架、阅读器、表格、限频状态正常 |
 
+## 后续修复（2026-12-31，同日）
+
+- 修复 opencli 适配器默认 COOKIE+domain 预导航导致额外请求首页触发 429（`navigateBefore:false` + `test/adapter.test.js`）。
+- opencli 1.8.7 adapter surface 在 AO3 导航报 `Navigation rejected.`：`OpencliFetcher` 改用 `opencli browser <session> open/eval/close`（browser surface），真实抓取 85531666 成功并缓存；详见 `docs/solutions/integration-issues/opencli-browser-surface-navigation.md`。
+- 直连 HTTP 通道从 Node `fetch`（HTTP/1.1，被风控 IP 挂起 30s 超时）改为 `node:http2`，约 1s 识别 429 并进入冷却；详见 `docs/solutions/integration-issues/ao3-http2-429-tarpit.md`。
+- 解析器补充单章作品回退：`#chapters > div.userstuff`（无 `chapter-N` 与 `module`）；真实单章 85531666 解析成功；详见 `docs/solutions/parsing/single-chapter-work-body.md`。
+- 降级时在服务端 stderr 打印 opencli 失败原因；测试增至 32 项并全部通过。
+
 ## 遗留
 
-- P2-01：opencli 浏览器桥接在线时的真实 `--via opencli` 端到端复验（当前环境 `opencli doctor` 显示 Chrome 扩展未连接）；阻塞原因与验收见 `ROADMAP.md`。
-- 其他 deferred 能力见 `ROADMAP.md`。
+- 当前出口 IP 直连 AO3 被 Cloudflare 429 风控（提示 bot servers overloaded / VPN）；opencli 浏览器通道可用。建议用户保持低频或用浏览器通道；HTTP 冷却余量见 `ao3r status`。
+- 其他 deferred 能力（P2-02 原始 HTML 缓存、P2-03 WebUI 删除、P2-04 章节级 notes）与 Open Questions 见 `ROADMAP.md`。

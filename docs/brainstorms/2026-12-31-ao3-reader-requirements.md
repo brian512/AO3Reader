@@ -32,11 +32,13 @@ audience: ai-agent + maintainer
 
 最终决策：
 1. 自写本地缓存（`meta.json` + `content.md`），缓存命中不发请求。
-2. 主通道：opencli 私有适配器 `ao3 page`（经浏览器桥接返回原始 HTML）；备选：直连 HTTP（诚实 UA、≥6 秒、429 退避不重试）。
+2. 主通道：opencli 浏览器桥接取原始 HTML；备选：直连 HTTP（诚实 UA、≥6 秒、429 退避不重试）。
 3. 不做 Agent-Reach 扩展，不提交上游，不公开分发抓取程序。
 4. 限频做成硬约束：最小 6 秒（不可调低）、单并发跨进程锁、429/403 冷却 15 分钟且不自动重试、opencli 降级也重新排队等待完整槽位。
 5. 同时提供 WebUI（供人交互）与 CLI（供 agent 调用，JSON 默认 + typed error + 稳定退出码）。
 6. 按 Vibe Coding 文档规范建立四份根文档 + `docs/`（ARCHITECTURE、brainstorms、plans、solutions）。
+
+实施后修订（2026-12-31）：OpenCLI 1.8.7 的 adapter surface 在 AO3 导航报 `Navigation rejected.`，主通道改为 `opencli browser <session> open/eval/close`（browser surface），私有适配器 `ao3 page` 保留为配置标记/手动命令；直连 HTTP 改用 `node:http2` 以在风控 IP 上快速拿到 429；解析器增加单章作品 `#chapters > div.userstuff` 回退。详见 `docs/solutions/` 与 `docs/ARCHITECTURE.md`。
 
 ## 范围边界（非目标）
 

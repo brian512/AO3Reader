@@ -12,23 +12,23 @@
 | WebUI/API | `src/server.js` + `public/` | 本地静态页面、`/api/*` JSON API、CSRF/CSP 防护、安全 Markdown 渲染 |
 | 编排 | `src/service.js` | 缓存命中 → 文件锁 → 限频槽位 → 抓取 → 解析 → 落盘；auto 降级 |
 | 限频 | `src/rate-limit.js` | 跨进程文件锁、持久化最小间隔 6s、429/403 冷却期 |
-| 抓取 | `src/fetchers.js` | opencli 私有适配器通道 + 直连 HTTP 备选；错误分类 |
-| 解析 | `src/parser.js` | 轻量 DOM、元数据/章节抽取、HTML→Markdown、错误页识别 |
+| 抓取 | `src/fetchers.js` | opencli 浏览器通道（`opencli browser` open/eval/close）+ HTTP/2 直连备选；错误分类 |
+| 解析 | `src/parser.js` | 轻量 DOM、元数据/章节抽取（含单章 `userstuff` 回退）、HTML→Markdown、错误页识别 |
 | 缓存 | `src/cache.js` | `works/<id>/{meta.json,content.md}` 原子写、列表 |
 | 领域/配置 | `src/url.js` `src/config.js` `src/errors.js` | `/works/<id>` 范围校验、env 配置（最小间隔硬下限 6000）、typed error |
-| OpenCLI 适配器 | `adapters/ao3/page.js` | 经浏览器桥接返回单篇作品原始 HTML（安装到 `~/.opencli/clis/ao3/page.js`） |
+| OpenCLI 适配器 | `adapters/ao3/page.js` | 单篇作品原始 HTML 适配器（安装到 `~/.opencli/clis/ao3/page.js`，作为通道配置标记/手动命令；自动抓取走 browser 子命令） |
 | 测试 | `test/` | `node --test`，合成 fixture 不含真实作品正文 |
 
 ## 架构
 
-端到端一句话：`WebUI/CLI → service（缓存优先）→ RateLimiter（文件锁 + 6s 槽位 + 冷却）→ opencli ao3 page 或直连 HTTP → parser → 本地缓存`。
+端到端一句话：`WebUI/CLI → service（缓存优先）→ RateLimiter（文件锁 + 6s 槽位 + 冷却）→ opencli browser 桥接或 HTTP/2 直连 → parser → 本地缓存`。
 
 状态真源：[`ROADMAP.md`](./ROADMAP.md)；架构导航：[`docs/ARCHITECTURE.md`](./docs/ARCHITECTURE.md)（代码是真源，文档是导航图）；需求 origin：[`docs/brainstorms/2026-12-31-ao3-reader-requirements.md`](./docs/brainstorms/2026-12-31-ao3-reader-requirements.md)；问题沉淀：[`docs/solutions/`](./docs/solutions/)。
 
 ## 常用命令
 
 ```bash
-node --test                          # 全量测试（当前 30 个）
+node --test                          # 全量测试（当前 32 个）
 npm test                             # 等价
 npm run setup                        # 安装 opencli 私有适配器到 ~/.opencli/clis/ao3/page.js
 opencli validate ao3                 # 校验私有适配器（不需要浏览器桥接）
@@ -52,8 +52,11 @@ AO3R_DATA_DIR=/tmp/ao3r-smoke node bin/ao3r.js ...        # 用临时数据目�
 - **缓存目录默认在 `~/.ao3reader`，不要在仓库内提交缓存。** `.gitignore` 已忽略 `data/`，不要改默认值到 repo 内。
 - **opencli 适配器是双份文件。** 仓库源 `adapters/ao3/page.js`，安装副本 `~/.opencli/clis/ao3/page.js`；改完源文件必须 `npm run setup` 并 `opencli validate ao3`。它只返回原始 HTML，字段解析统一在 `src/parser.js`。
 - **opencli 适配器必须保留 `navigateBefore: false`。** OpenCLI 对 `Strategy.COOKIE` + `domain` 默认会先预导航到 `https://archiveofourown.org`，导致每次抓取额外发一次 AO3 首页请求（不受限频计数、易触发 429）；`page.goto` 只允许在 `func` 内显式调用一次。`test/adapter.test.js` 做了静态防回归。
+- **当前 opencli 抓取走 `opencli browser` 子命令而不是 adapter surface。** OpenCLI 1.8.7 的 adapter surface 导航 AO3 会报 `Navigation rejected.`（`opencli ao3 page` / `opencli web read` 均复现），而 `opencli browser <session> open/eval/close` 的 browser surface 正常。`OpencliFetcher` 每次生成唯一 `ao3r-*` session，open 成功后必须 close；open 失败不额外 close。适配器文件仍作为 `available()` 配置标记。
+- **HTTP 通道必须用 `node:http2`，不要改回 `fetch`。** Node `fetch`/undici 走 HTTP/1.1，AO3/Cloudflare 对被风控 IP 可能挂起连接（表现为 30s 超时 `FETCH_FAILED`），而 HTTP/2 能在约 1s 返回 429 文本页，从而正确进入冷却。
+- **单章作品 #chapters 结构不同。** 新版 AO3 单章页是 `#chapters > h3.landmark + div.userstuff`，没有 `id="chapter-N"`，`userstuff` 也没有 `module` class；解析回退必须接受纯 `userstuff`。
 - **降级诊断看 stderr。** `auto` 模式 opencli 失败降级前会在 stderr 打印 `[ao3r] opencli channel failed (...)`；排查 429 时先看这条原因，不要盲目清 `state.json` 冷却。
-- **不要改用 `opencli web read`。** 曾实测可取整页 Markdown，但带导航噪声且拿不到干净结构化字段；当前方案是私有适配器取 HTML + 本地解析。
+- **不要改用 `opencli web read`。** 曾实测可取整页 Markdown，但带导航噪声且拿不到干净结构化字段；当前方案是 OpenCLI 浏览器桥接（browser 子命令 / 私有适配器）取原始 HTML + 本地解析。
 - **Node ≥ 22。** 依赖原生 `fetch`、`AbortSignal.timeout`、`node:test`；没有 `npm install` 步骤。
 - **WebUI 无鉴权且默认只绑 `127.0.0.1`。** 不要把 `--host`/`AO3R_HOST` 改成 `0.0.0.0` 暴露到公网；POST 接口依赖 JSON Content-Type 与同源 Origin 校验防 CSRF。
 

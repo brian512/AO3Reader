@@ -53,11 +53,11 @@ AO3 上的一个作品页，URL 形如 `https://archiveofourown.org/works/<id>`�
 
 ### 抓取通道（Fetch Channel）
 真正向 AO3 发起请求的实现，共两个：
-- **opencli 通道**：调用私有 OpenCLI 适配器 `opencli ao3 page <canonicalUrl> -f json`，经浏览器桥接返回原始 HTML；优先通道。
-- **HTTP 通道**：Node 原生 `fetch` 直连，诚实 `User-Agent`（可由 `AO3R_CONTACT` 加联系方式）；备选通道。
+- **opencli 通道**：驱动 `opencli browser <session> open <url> --window background` → `eval` 取 `document.documentElement.outerHTML` → `close`，经 OpenCLI 浏览器桥接复用真实 Chrome 会话取原始 HTML；优先通道。
+- **HTTP 通道**：Node `node:http2` 直连（不依赖 Node `fetch` 的 HTTP/1.1），诚实 `User-Agent`（可由 `AO3R_CONTACT` 加联系方式）；备选通道，能快速识别 429。
 
 ### opencli 私有适配器（ao3 page）
-`adapters/ao3/page.js`（安装到 `~/.opencli/clis/ao3/page.js`）。只接受 `/works/<id>`，通过 `page.goto` 打开作品页并返回 `{url,title,html}`；不搜索、不重试、不管限频。限频由 AO3Reader 的 RateLimiter 统一负责。
+`adapters/ao3/page.js`（安装到 `~/.opencli/clis/ao3/page.js`）。只接受 `/works/<id>`，通过 `page.goto` 打开作品页并返回 `{url,title,html}`；不搜索、不重试、不管限频。当前它的存在同时作为 opencli 通道「已配置」标记（`available()` 检查该文件），也可手动执行 `opencli ao3 page <url> -f json`；自动抓取因 OpenCLI 1.8.7 adapter surface 在 AO3 上报 `Navigation rejected.` 而改走 `opencli browser` 子命令（browser surface 正常）。若未来 OpenCLI 修复 adapter surface，可切回单命令适配器通道（见 ROADMAP Open Questions）。
 
 ### 安全降级（Fallback）
 `auto` 模式下 opencli 通道出现 `OPENCLI_UNAVAILABLE`（桥接未连接/未安装/opencli 缺失）或 `OPENCLI_FAILED` 时，不立即直连，而是回到 RateLimiter 重新排队等待一个完整 `minIntervalMs` 槽位后再尝试 HTTP 通道。`RATE_LIMITED`、`PLATFORM_BLOCKED`、`LOGIN_REQUIRED`、`NOT_FOUND`、`PARSE_ERROR` 不降级重试。详情见 [`docs/solutions/integration-issues/opencli-browser-bridge-fallback.md`](./docs/solutions/integration-issues/opencli-browser-bridge-fallback.md)。
@@ -84,5 +84,5 @@ AO3 上的一个作品页，URL 形如 `https://archiveofourown.org/works/<id>`�
 - **「缓存」**：`opencli` 的 `OPENCLI_CACHE_DIR` 只存抓包/浏览器状态；本项目说「缓存」一律指 AO3Reader 内容缓存（`~/.ao3reader/works/`）。
 - **「正文」**：不含作品标题、摘要、start notes、元数据；含章节标题与作品级 End Notes。章节级 notes/summary 目前不保存（见 ROADMAP P2-04）。
 - **「read」**：`ao3r read` 的语义是「确保作品在本地缓存中并返回」——可能命中缓存，不一定发生网络请求；要强制请求用 `--refresh`。
-- **「opencli 通道」**：指私有适配器 `opencli ao3 page`（返回原始 HTML），**不是** `opencli web read`（整页 Markdown，噪声多、缺结构化字段，已否决）。
+- **「opencli 通道」**：当前指 `opencli browser <session> open/eval/close` 浏览器桥接取原始 HTML（原始导航为 `opencli web read` 产出的整页 Markdown 噪声多、缺结构化字段，已否决）；私有适配器 `opencli ao3 page` 保留为手动单命令与配置标记，因 OpenCLI 1.8.7 adapter surface 在 AO3 导航被拒而暂不作为自动抓取路径。
 - **「限频」vs「冷却」**：限频是最小间隔 + 单并发；冷却是 429/403 后的一段时间直接拒绝请求。两者都由 `RateLimiter` 管理但触发条件不同。

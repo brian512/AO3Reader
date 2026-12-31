@@ -20,25 +20,18 @@ audience: ai-agent
 | 本地内容缓存（`meta.json` + `content.md`，原子写，命中不发请求） | done | `src/cache.js`、`~/.ao3reader/works/<id>/` |
 | 跨进程限频器（文件锁、≥6s 持久化间隔、429/403 冷却、无自动重试） | done | `src/rate-limit.js`、`test/rate-limit.test.js` |
 | 抓取编排与 auto 安全降级（opencli → 重新排队 → HTTP） | done | `src/service.js`、`test/service.test.js` |
-| 两个抓取通道：opencli 私有适配器 `ao3 page` + 直连诚实 UA HTTP | done | `adapters/ao3/page.js`、`src/fetchers.js`；`opencli validate ao3` PASS；HTTP 通道已实测一次真实抓取 |
-| AO3 解析器（元数据、全部章节、HTML→Markdown、错误页识别） | done | `src/parser.js`、`test/parser.test.js`；已用真实页面（临时）校验 |
+| 两个抓取通道：opencli 浏览器通道（browser surface `open/eval/close`）+ HTTP/2 直连备选 | done | `src/fetchers.js`、`adapters/ao3/page.js`；`opencli validate ao3` PASS；opencli 通道已实机抓取作品 85531666 成功（`fetchedVia: opencli`）；HTTP/2 已验证可快速识别 429 |
+| AO3 解析器（元数据、全部章节、HTML→Markdown、错误页识别、单章 `userstuff` 回退） | done | `src/parser.js`、`test/parser.test.js`；已用真实页面（临时）校验多章与单章结构 |
 | CLI `ao3r`（read/list/show/cat/status/serve/setup，JSON 契约 + 退出码） | done | `bin/ao3r.js`、`src/cli.js`、`test/cli.test.js` |
 | 本地 WebUI（书架、阅读器、缓存/刷新、复制/下载 Markdown、限频状态） | done | `src/server.js`、`public/`、`test/server.test.js`；已 headless 截图核对 |
-| 测试套件（30 项，`node --test`） | done | `test/*.test.js`、`test/fixtures/work.html`（合成） |
+| 测试套件（32 项，`node --test`） | done | `test/*.test.js`、`test/fixtures/work.html`（合成） |
 | 文档规范（四份根文档 + ARCHITECTURE + brainstorm/plan/solution） | done | `AGENTS.md`、`README.md`、`ROADMAP.md`、`CONCEPTS.md`、`docs/` |
 
 ## 当前状态
 
-本地可用：CLI 与 WebUI 已实现并通过 30 项自动化测试，HTTP 通道完成真实低频抓取验证（作品 62407186，写入临时数据目录后已清理）。opencli 通道适配器已安装且 `opencli validate ao3` 通过，但本机 Chrome/OpenCLI 扩展当前未连接，浏览器桥接在线时的真实 `ao3 page` 端到端路径尚未实测（失败分类已验证为 `OPENCLI_UNAVAILABLE` 并触发安全降级）。
+本地可用：CLI 与 WebUI 通过 32 项自动化测试；opencli 浏览器通道已实机抓取作品 85531666 并保存（`--via opencli`，未降级）；HTTP 通道已改为 HTTP/2 并能正确识别 429 进入冷却。注意当前出口 IP 直连 AO3 会被 Cloudflare 返回 429（提示 bot servers overloaded / VPN），此时 opencli 浏览器通道仍可正常读取；两者都受限时遵循冷却等待或切换网络。
 
 ## 待办
-
-### P2-01 opencli 浏览器桥接在线时的实机复验（blocked）
-
-- 状态：blocked（前置条件：Chrome 运行且 OpenCLI 扩展已连接，`opencli doctor` 全绿）
-- 目标：在浏览器桥接可用时执行 `node bin/ao3r.js read <public-work-id> --via opencli --format json`，确认返回真实 HTML、解析成功、`fetchedVia=opencli`、缓存写入且限频状态正确。
-- 关键文件：`adapters/ao3/page.js`、`src/fetchers.js`、`src/service.js`
-- 验收：一次真实请求成功保存；`ao3r status --json` 显示 `lastVia: "opencli"`；随后重复 `read` 命中缓存不再请求。
 
 ### P2-02 缓存原始 HTML 以便离线重解析（deferred）
 
@@ -66,6 +59,7 @@ audience: ai-agent
 2. 是否需要保留原始 HTML（P2-02）以及保留策略/清理命令？
 3. 限频参数（最小间隔、冷却期）是否需要在 WebUI 暴露只读展示或设置？目前只通过 env 配置。
 4. 是否需要把 CLI 通过 `npm link` 暴露为全局 `ao3r` 命令并在 README 默认使用？目前文档使用 `node bin/ao3r.js`。
+5. OpenCLI 升级到 2.x 后 adapter surface 是否可在 AO3 正常导航？若修复，评估从 `opencli browser` 三次子命令切回单命令 `opencli ao3 page`（当前 1.8.7 实测 adapter surface 报 `Navigation rejected.`）。
 
 ## 文档索引
 
@@ -78,3 +72,6 @@ audience: ai-agent
 | 需求 origin | [`docs/brainstorms/2026-12-31-ao3-reader-requirements.md`](./docs/brainstorms/2026-12-31-ao3-reader-requirements.md) |
 | 实施计划 | [`docs/plans/2026-12-31-01-feature-ao3-reader-plan.md`](./docs/plans/2026-12-31-01-feature-ao3-reader-plan.md) |
 | 问题沉淀：opencli 桥接不可用降级 | [`docs/solutions/integration-issues/opencli-browser-bridge-fallback.md`](./docs/solutions/integration-issues/opencli-browser-bridge-fallback.md) |
+| 问题沉淀：adapter surface 导航被拒 | [`docs/solutions/integration-issues/opencli-browser-surface-navigation.md`](./docs/solutions/integration-issues/opencli-browser-surface-navigation.md) |
+| 问题沉淀：HTTP/1.1 挂起与 HTTP/2 429 | [`docs/solutions/integration-issues/ao3-http2-429-tarpit.md`](./docs/solutions/integration-issues/ao3-http2-429-tarpit.md) |
+| 问题沉淀：单章作品正文解析 | [`docs/solutions/parsing/single-chapter-work-body.md`](./docs/solutions/parsing/single-chapter-work-body.md) |

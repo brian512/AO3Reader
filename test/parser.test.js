@@ -63,11 +63,16 @@ test('parses work metadata, chapters and markdown content', () => {
 });
 
 test('single chapter fallback still extracts body', () => {
-  const html = `<div id="workskin"><div class="preface group"><h2 class="title heading">Solo</h2><h3 class="byline heading"><a rel="author">anon</a></h3></div><div class="userstuff module" role="article"><h3 class="landmark heading">Chapter Text</h3><p>Only text.</p></div></div>`;
+  // Newer AO3 single-chapter pages render #chapters > h3.landmark + div.userstuff
+  // without the `module` class and without a chapter-N wrapper.
+  const html = `<div id="workskin"><div class="preface group"><h2 class="title heading">Solo</h2><h3 class="byline heading"><a rel="author">anon</a></h3></div><div id="chapters" role="article"><h3 class="landmark heading" id="work">Work Text:</h3><div class="userstuff"><p>Only text.</p></div></div></div>`;
   const { meta, contentMarkdown } = parseWorkHtml(html, { workId: '9' });
   assert.equal(meta.title, 'Solo');
   assert.deepEqual(meta.authors, ['anon']);
   assert.equal(contentMarkdown.trim(), '## Chapter 1\n\nOnly text.');
+
+  const withModule = `<div id="workskin"><div class="preface group"><h2 class="title heading">Solo</h2><h3 class="byline heading"><a rel="author">anon</a></h3></div><div class="userstuff module" role="article"><h3 class="landmark heading">Chapter Text</h3><p>Module text.</p></div></div>`;
+  assert.equal(parseWorkHtml(withModule, { workId: '10' }).contentMarkdown.trim(), '## Chapter 1\n\nModule text.');
 });
 
 test('classifies restricted, missing, adult and rate-limited pages', () => {

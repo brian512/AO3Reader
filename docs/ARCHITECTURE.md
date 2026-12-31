@@ -21,10 +21,10 @@ flowchart TD
   LOCK --> RECHECK{锁内复查缓存}
   RECHECK -->|已存在且非 refresh| HIT
   RECHECK -->|仍需抓取| SLOT[RateLimiter.waitForSlot<br/>写 lastAttemptAtMs 占位]
-  SLOT --> OPENCLI[OpencliFetcher<br/>opencli ao3 page url -f json]
+  SLOT --> OPENCLI[OpencliFetcher<br/>opencli browser session<br/>open / eval / close]
   OPENCLI -->|成功| PARSE
   OPENCLI -->|OPENCLI_UNAVAILABLE/OPENCLI_FAILED<br/>且 mode=auto| SLOT
-  SLOT --> HTTP[HttpFetcher<br/>fetch + 诚实 User-Agent]
+  SLOT --> HTTP[HttpFetcher<br/>node:http2 + 诚实 User-Agent]
   HTTP --> PARSE[parseWorkHtml<br/>检测错误页 + 元数据 + 章节 Markdown]
   PARSE -->|成功| SAVE[cache.save 原子写 content.md/meta.json]
   SAVE --> DONE[返回 work + fetchedVia + fallback]
@@ -90,13 +90,13 @@ stateDiagram-v2
 | `src/parser.js` | `parseHtml`、`parseWorkHtml(html,{workId})`、`htmlToMarkdown`、`textOf`、`findAll/findFirst`；错误页检测 |
 | `src/cache.js` | `createCache(dataDir)` → `get/save/list/has/dirFor`；临时文件 + rename 原子写 |
 | `src/rate-limit.js` | `RateLimiter`：`withLock`, `waitForSlot`, `recordOutcome`, `status` |
-| `src/fetchers.js` | `createHttpFetcher(config,{fetchImpl})`、`createOpencliFetcher(config,{execImpl,existsSyncImpl})`、`detectHtmlBlock`、`parseRetryAfter`、`parseOpencliRows` |
+| `src/fetchers.js` | `createHttpFetcher(config,{requestImpl})` 使用 `http2Request`（Node `node:http2`，跟随重定向，status 映射）；`createOpencliFetcher(config,{execImpl,existsSyncImpl})` 驱动 `opencli browser <session> open <url> --window background` → `eval` 取 `{url,title,html}` → `close`（session 名 `ao3r-<uuid8>`；open 失败不额外 close）；`detectHtmlBlock`、`parseRetryAfter`、`parseBrowserEvalResult` |
 | `src/service.js` | `createService({config,cache,limiter,fetchers,clock})` → `ensureWork/getWork/listWorks/readContent/status` |
 | `src/runtime.js` | `createRuntime(env, overrides)` 装配 config/cache/limiter/fetchers/service |
 | `src/server.js` | `createServer({service,publicDir})`、`startServer({service,config,port,host})` |
 | `src/cli.js` | `runCli(argv, io)`：命令解析、`--format`、`--via`、`--refresh`、`--no-content`；错误输出 |
 | `src/adapter-install.js` | `installAdapter({targetPath})` 复制 `adapters/ao3/page.js` 并幂等判断 |
-| `adapters/ao3/page.js` | OpenCLI 私有适配器：`site:'ao3', name:'page', strategy: COOKIE, browser:true, navigateBefore:false`；参数 `url`；columns `url,title,html`。**必须保留 `navigateBefore:false`**：OpenCLI 对 COOKIE+domain 默认会先预导航到 `https://archiveofourown.org`，会额外发一次不受限频器管理的 AO3 首页请求；本适配器在 `func` 内只做一次 `page.goto` 到作品页 |
+| `adapters/ao3/page.js` | OpenCLI 私有适配器：`site:'ao3', name:'page', strategy: COOKIE, browser:true, navigateBefore:false`；参数 `url`；columns `url,title,html`。**必须保留 `navigateBefore:false`**：OpenCLI 对 COOKIE+domain 默认会先预导航到 `https://archiveofourown.org`，会额外发一次不受限频器管理的 AO3 首页请求。当前自动抓取**不走** adapter surface（OpenCLI 1.8.7 在 AO3 上报 `Navigation rejected.`），改走 `opencli browser` 子命令；适配器文件仍由 `npm run setup` 安装，并作为 `OpencliFetcher.available()` 的配置标记/手动命令。详见 `docs/solutions/integration-issues/opencli-browser-surface-navigation.md` |
 | `public/*` | `index.html` 结构；`style.css`（浅/深色变量、响应式）；`app.js`（书架/阅读器/状态轮询）；`markdown.js`（纯函数安全渲染，可单测） |
 
 ## 四、存储布局与数据 schema
@@ -156,7 +156,7 @@ stateDiagram-v2
   - `chaptersRoot = #chapters || workskin`；章节节点 = `hasClass(chapter)` 且 `id` 匹配 `/^chapter-\d+$/`（不能只按 class，内部 `.chapter.preface` 也带 `chapter`）。
   - 章节标题：章节内第一个 `.title`，为空/`Chapter Text` 时回退 `Chapter N`。
   - 正文容器：章节内第一个同时带 `userstuff` 与 `module` class 的节点；`h3.landmark.heading`、`.landmark`、`script/style` 等在转换时跳过。
-  - 无 `id=chapter-*` 时回退：`chaptersRoot` 内第一个 `userstuff.module` 作为单章，标题 `Chapter 1`。
+  - 无 `id=chapter-*` 的**单章作品**回退：`#chapters` 下结构为 `h3.landmark + div.userstuff`（没有 `module` class）；优先找 `userstuff.module`，再找第一个带 `userstuff` 的节点作为单章，标题 `Chapter 1`。相关坑见 `docs/solutions/parsing/single-chapter-work-body.md`。
   - 章节 Markdown 拼接：`## <title>\n\n<body>`；若有 `#work_endnotes` 追加 `## End Notes\n\n<markdown>`；`normalizeMarkdown` 收敛空行到最多 2 个。
 - `htmlToMarkdown` 支持：`p/br/hr`、`h1-h6`、`blockquote`、`ul/ol/li`、`pre/code`、`em/i`、`strong/b`、`s/strike/del`、`a`（相对路径补全为 `https://archiveofourown.org/...`）、`img`（仅 alt → `[image: alt]`）、`table`（th 首行生成表头分隔）、`dl/dt/dd`；`h3.heading`（Summary:/Notes: 等）与 `.landmark` 跳过。
 - 纯函数无 I/O，可用合成 HTML fixture 离线测试（`test/fixtures/work.html`）。
@@ -198,9 +198,10 @@ WebUI 防护：默认只绑定 `127.0.0.1`；POST 要求 JSON Content-Type（否
 | 测试文件 | 覆盖 |
 |----------|------|
 | `test/url.test.js` | 合法 id/URL/章节 URL；拒绝搜索/标签/下载/其他域名 |
-| `test/parser.test.js` | DOM 解析、实体、元数据、章节 Markdown、单章回退、restricted/not found/adult/robot 识别 |
+| `test/parser.test.js` | DOM 解析、实体、元数据、章节 Markdown、单章（含 `userstuff` 无 `module`）回退、restricted/not found/adult/robot 识别 |
 | `test/rate-limit.test.js` | 6s 间隔持久化、冷却 `Retry-After`、`PLATFORM_BLOCKED`、并发锁串行、陈旧锁清理 |
-| `test/fetchers.test.js` | HTML 阻断页检测、HTTP 状态映射、opencli 输出解析与错误分类 |
+| `test/fetchers.test.js` | HTML 阻断页检测、HTTP/2 通道状态映射（含 ETIMEDOUT）、opencli browser open/eval/close 流程与错误分类、close 清理 |
+| `test/adapter.test.js` | `ao3 page` 适配器静态防回归（`navigateBefore:false`、columns、单作品路径） |
 | `test/service.test.js` | 缓存命中不请求、refresh 等待、auto 降级重新排队、限频冷却不降级、解析级错误不重试 |
 | `test/cache.test.js` | 原子保存/读取/列表、损坏缓存报告与列表跳过 |
 | `test/server.test.js` | 静态资源、CSP、API CRUD、缓存、CSRF/Content-Type 校验、404/400 |
@@ -212,6 +213,9 @@ WebUI 防护：默认只绑定 `127.0.0.1`；POST 要求 JSON Content-Type（否
 
 - [`CONCEPTS.md`](../CONCEPTS.md) — 域词汇与已消解歧义
 - [`ROADMAP.md`](../ROADMAP.md) — 唯一进度真源与待办 P2-xx
-- [`docs/solutions/integration-issues/opencli-browser-bridge-fallback.md`](../solutions/integration-issues/opencli-browser-bridge-fallback.md) — 降级设计与踩坑
+- [`docs/solutions/integration-issues/opencli-browser-bridge-fallback.md`](../solutions/integration-issues/opencli-browser-bridge-fallback.md) — 降级设计与「桥接错误 vs AO3 限流」分类
+- [`docs/solutions/integration-issues/opencli-browser-surface-navigation.md`](../solutions/integration-issues/opencli-browser-surface-navigation.md) — adapter surface `Navigation rejected.` 与 browser surface 方案
+- [`docs/solutions/integration-issues/ao3-http2-429-tarpit.md`](../solutions/integration-issues/ao3-http2-429-tarpit.md) — Node fetch HTTP/1.1 超时 vs HTTP/2 快速拿到 429
+- [`docs/solutions/parsing/single-chapter-work-body.md`](../solutions/parsing/single-chapter-work-body.md) — 单章作品 `div.userstuff` 无 `module` / 无 `chapter-N` 的解析回退
 - [`docs/brainstorms/2026-12-31-ao3-reader-requirements.md`](../brainstorms/2026-12-31-ao3-reader-requirements.md) — 需求与范围 origin
 - [`docs/plans/2026-12-31-01-feature-ao3-reader-plan.md`](../plans/2026-12-31-01-feature-ao3-reader-plan.md) — 实施计划与验证记录

@@ -9,8 +9,8 @@
 | 层级 | 技术 |
 |------|------|
 | 运行时 | Node.js ≥ 22（ESM，零 npm 依赖；原生 `fetch`、`node:test`、`node:http`） |
-| 抓取通道 A | `opencli` 私有适配器 `ao3 page`（经 OpenCLI 浏览器桥接复用真实 Chrome 会话） |
-| 抓取通道 B | 直连 HTTP（诚实 User-Agent，OpenCLI 不可用时的保守降级） |
+| 抓取通道 A | OpenCLI 浏览器桥接：驱动 `opencli browser <session> open/eval/close` 复用真实 Chrome 会话取原始 HTML（`npm run setup` 安装的私有适配器 `ao3 page` 作为通道配置标记，也可手动调用） |
+| 抓取通道 B | HTTP/2 直连（Node `node:http2`，诚实 User-Agent；能快速识别 AO3/Cloudflare 429，OpenCLI 不可用时的保守降级） |
 | 正文解析 | 自研轻量 HTML DOM + AO3 选择器 + HTML→Markdown（`src/parser.js`） |
 | 存储 | 本地文件缓存（默认 `~/.ao3reader/works/<workId>/{meta.json,content.md}`） |
 | 限频 | 跨进程文件锁 + 持久化请求时钟 + 429/403 冷却期（`src/rate-limit.js`） |
@@ -29,7 +29,7 @@
 
 ```bash
 # 运行环境：Node.js >= 22；无需 npm install（零依赖）
-npm test                 # 30 个单元/集成测试
+npm test                 # 32 个单元/集成测试
 
 npm run setup            # 把私有 opencli 适配器安装到 ~/.opencli/clis/ao3/page.js
 opencli validate ao3     # 预期：PASS
@@ -63,7 +63,7 @@ flowchart LR
   CLI --> Service
   Service -->|命中且非 refresh| Cache[(本地缓存 works/id/)]
   Service -->|未命中 / refresh| Gate[RateLimiter 文件锁 + 限频槽位]
-  Gate --> Opencli[opencli 通道: ao3 page<br/>浏览器桥接]
+  Gate --> Opencli[opencli 通道: browser 桥接<br/>open/eval/close]
   Opencli -->|不可用/失败 且 auto| Http[HTTP 通道: 诚实 UA 直连]
   Opencli --> Parser[src/parser.js]
   Http --> Parser
@@ -82,12 +82,12 @@ flowchart LR
 | `src/cli.js` | 命令解析、输出格式、退出码映射 |
 | `src/service.js` | 缓存 → 锁 → 限频 → 抓取 → 解析 → 落盘编排 |
 | `src/rate-limit.js` | 跨进程文件锁、最小间隔、冷却期状态 |
-| `src/fetchers.js` | `opencli ao3 page` 与直连 HTTP 两个抓取通道 |
+| `src/fetchers.js` | opencli 浏览器通道（`opencli browser` open/eval/close）与 HTTP/2 直连两个抓取通道 |
 | `src/parser.js` | AO3 作品页 HTML 解析与 HTML→Markdown |
 | `src/cache.js` | `works/<id>/meta.json` + `content.md` 原子读写 |
 | `src/server.js` | 本地 WebUI 静态服务 + JSON API + CSRF 防护 |
 | `src/config.js` / `src/errors.js` / `src/url.js` | 配置、typed error、作品链接范围校验 |
-| `adapters/ao3/page.js` | OpenCLI 私有适配器源码（安装副本在 `~/.opencli/clis/ao3/page.js`） |
+| `adapters/ao3/page.js` | OpenCLI 私有适配器源码（`npm run setup` 安装到 `~/.opencli/clis/ao3/page.js`，作为 opencli 通道配置标记与手动命令；当前自动抓取走 `opencli browser` 子命令） |
 | `public/` | WebUI 页面、样式、安全 Markdown 渲染器 |
 | `test/` | `node:test` 单测/集成测试与合成 fixture（不含真实作品正文） |
 | `docs/` | 架构、需求 origin、实施计划、问题沉淀 |
@@ -113,10 +113,10 @@ AO3 的 `robots.txt` 禁止搜索、标签搜索、下载等路径；ToS 也明�
 工具不提供登录、不保存账号、不绕过 restricted 限制。公开作品可读；restricted 作品会返回 `LOGIN_REQUIRED`（退出码 6）。提示：opencli 通道复用你本机浏览器已有会话，若你在该 Chrome 中已登录 AO3，可能能看到你本人账号可见的内容；这属于你本人浏览器会话的附带结果，工具不主动登录也不建议用于读取 restricted 作品。
 
 **5. 遇到 429 / 403 怎么办？**
-等冷却期结束（`ao3r status` 可查看 `cooldownUntil`）。不要删除 `state.json` 绕过冷却，也不要并发启动多个进程抓新作品。若频繁触发，调大 `AO3R_MIN_INTERVAL_MS` 与 `AO3R_COOLDOWN_MS`。
+等冷却期结束（`ao3r status` 可查看 `cooldownUntil`）。不要删除 `state.json` 绕过冷却，也不要并发启动多个进程抓新作品。若频繁触发，调大 `AO3R_MIN_INTERVAL_MS` 与 `AO3R_COOLDOWN_MS`。若 AO3 返回「The bot servers are currently overloaded / using a VPN」，通常是出口 IP 被站方风控：HTTP 通道会快速识别 429 并进入冷却；opencli 浏览器通道使用真实 Chrome 会话可能仍能正常读取，若浏览器也返回 429 同样进入冷却，可切换网络/关闭代理或等待后再试。
 
 **6. opencli 不可用还能用吗？**
-可以。`--via auto` 在 opencli 适配器未安装时直接走 HTTP；已安装但浏览器桥接不可用/失败时，消耗下一个限频槽位后降级 HTTP。`--via http` 可强制直连，`--via opencli` 可强制只走浏览器通道（失败即返回 `OPENCLI_UNAVAILABLE`，退出码 7）。
+可以。`--via auto` 在 opencli 通道未配置（`npm run setup` 未执行、适配器标记不存在）时直接走 HTTP；已配置但浏览器桥接不可用/失败时，消耗下一个限频槽位后降级 HTTP。`--via http` 可强制直连，`--via opencli` 可强制只走浏览器通道（失败即返回 `OPENCLI_UNAVAILABLE`，退出码 7）。当前抓取通过 `opencli browser <session> open/eval/close` 驱动浏览器，因为 OpenCLI 1.8.7 的 adapter surface 在 AO3 上导航会被拒（`Navigation rejected.`）；私有适配器 `ao3 page` 仍由 `npm run setup` 安装并可通过 `opencli validate ao3` 校验，可用于手动取单篇 HTML。
 
 **7. WebUI 有哪些本地安全防护？**
 只监听回环地址；POST API 要求 `Content-Type: application/json` 且校验 `Origin` 同源；静态文件禁止路径穿越；设置 CSP、`X-Frame-Options: DENY`、`nosniff`；正文由 `public/markdown.js` 先 HTML 转义再生成固定标签，链接只允许 `http(s)://`，不会执行 AO3 页面脚本。

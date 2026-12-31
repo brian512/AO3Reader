@@ -19,7 +19,7 @@ tags:
 
 ## Context
 
-AO3Reader 优先使用 opencli 私有适配器 `ao3 page` 经真实 Chrome 桥接抓取（反爬稳定性更好），备选直连 HTTP。开发/验证时本机 `opencli doctor` 显示 daemon 运行但 Chrome 扩展未连接：
+AO3Reader 优先使用 opencli 浏览器桥接抓取（反爬稳定性更好），备选直连 HTTP。开发/验证时本机 `opencli doctor` 显示 daemon 运行但 Chrome 扩展未连接：
 
 - `opencli doctor` → `[MISSING] Extension: not connected` / `[FAIL] Connectivity`
 - 真实调用 `opencli ao3 page <url> -f json` → 子进程非零退出，stderr 含 `Browser Bridge` / `not connected`
@@ -74,4 +74,5 @@ AO3Reader 优先使用 opencli 私有适配器 `ao3 page` 经真实 Chrome 桥�
 - 私有 opencli 适配器自己 `page.goto` 时必须显式 `navigateBefore: false`，并保留 `test/adapter.test.js` 的静态断言；每次真实抓取只能有 1 次作品页导航（浏览器加载页面静态资源除外）。
 - 错误分类改动必须补 `test/fetchers.test.js` 的对应断言；不要把未知错误默认当作限流。
 - 想强制直连时使用 `--via http` / `AO3R_FETCH_MODE=http`，不要为了省 6 秒绕过限频状态。
-- 排查时 `opencli doctor` 先确认扩展连接；浏览器桥接恢复后按 `ROADMAP.md` P2-01 做一次 `--via opencli` 实机复验。
+- OpenCLI 升级或浏览器桥接状态变化后做一次 `--via opencli` 实机复验（见 `ROADMAP.md` Open Questions）。
+- 后续实测发现 adapter surface 在 AO3 上报 `Navigation rejected.` 且 HTTP/1.1 会被挂起，见 `opencli-browser-surface-navigation.md` 与 `ao3-http2-429-tarpit.md`。

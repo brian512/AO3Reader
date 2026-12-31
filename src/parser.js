@@ -749,10 +749,12 @@ export function parseWorkHtml(html, { workId = '' } = {}) {
       chapterRecords.push({ index: idx + 1, title: chapterTitle, chars: body.length });
     });
   } else {
-    const contentEl = findFirst(
-      chaptersRoot,
-      (n) => hasClass(n, 'userstuff') && hasClass(n, 'module'),
-    );
+    // Single-chapter works have no <div class="chapter" id="chapter-N">;
+    // AO3 renders the body directly as #chapters > h3.landmark + div.userstuff
+    // (older/multi-chapter bodies also carry the `module` class).
+    const contentEl =
+      findFirst(chaptersRoot, (n) => hasClass(n, 'userstuff') && hasClass(n, 'module')) ||
+      findFirst(chaptersRoot, (n) => hasClass(n, 'userstuff'));
     if (contentEl) {
       const body = htmlToMarkdown(contentEl, { baseUrl: AO3_ORIGIN });
       if (body) {
