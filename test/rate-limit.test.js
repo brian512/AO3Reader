@@ -38,8 +38,8 @@ test('enforces minimum interval across calls using persisted state', async () =>
     assert.equal(first.attemptAt, 1_000_000);
 
     const second = await limiter.withLock(() =>
-      limiter.waitForSlot({ via: 'opencli' }).then(async (slot) => {
-        await limiter.recordOutcome({ via: 'opencli', outcome: 'ok' });
+      limiter.waitForSlot({ via: 'stealthy' }).then(async (slot) => {
+        await limiter.recordOutcome({ via: 'stealthy', outcome: 'ok' });
         return slot;
       }),
     );
@@ -49,7 +49,7 @@ test('enforces minimum interval across calls using persisted state', async () =>
 
     const status = await limiter.status();
     assert.equal(status.lastAttemptAt, new Date(1_006_000).toISOString());
-    assert.equal(status.lastVia, 'opencli');
+    assert.equal(status.lastVia, 'stealthy');
     assert.equal(status.retryAfterMs, 6000);
     assert.equal(status.coolingDown, false);
 

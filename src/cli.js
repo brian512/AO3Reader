@@ -7,7 +7,7 @@ import { APP_NAME, APP_VERSION, FETCH_MODES } from './config.js';
 import { AppError, toAppError } from './errors.js';
 import { parseWorkRef, isValidWorkId } from './url.js';
 import { createRuntime } from './runtime.js';
-import { installAdapter } from './adapter-install.js';
+import { checkScrapling } from './fetchers.js';
 import { startServer } from './server.js';
 
 const KNOWN_FLAGS = {
@@ -47,14 +47,14 @@ Commands:
   cat <id>           Print saved chapter text as Markdown
   status             Show cache, channel and rate-limit status
   serve              Start the local WebUI (default http://127.0.0.1:4173)
-  setup              Install the private OpenCLI adapter (~/.opencli/clis/ao3/page.js)
+  setup              Check the Scrapling runtime (run "npm run setup" to install)
   version            Print version
 
 Options:
   -f, --format <fmt>   json | md | text (default: json when piped, md/text on TTY)
       --json            Shorthand for --format json
       --refresh         Re-fetch even when a cached copy exists (still rate-limited)
-      --via <mode>      auto | opencli | http (default: AO3R_FETCH_MODE or auto)
+      --via <mode>      auto | stealthy | http (default: AO3R_FETCH_MODE or auto)
       --no-content      Omit content from "read --format json" output
       --data-dir <dir>  Override AO3R_DATA_DIR / default ~/.ao3reader
       --port <n>        Port for serve (default 4173)
@@ -67,7 +67,7 @@ Rate limit: at least 6 seconds between outbound attempts, single concurrency,
 429/403 enters a cooldown and never retries automatically.
 
 Exit codes: 0 ok · 1 upstream/internal · 2 bad input/config · 3 rate limited ·
-4 blocked · 5 not found · 6 login/restricted · 7 opencli unavailable
+4 blocked · 5 not found · 6 login/restricted · 7 scrapling unavailable
 `;
 }
 
@@ -205,7 +205,7 @@ async function printError(io, error, format) {
 async function runRead(positional, flags, io) {
   const format = resolveFormat(flags, { ttyDefault: io.stdout.isTTY ? 'md' : 'json' });
   if (flags.help) {
-    writeOut(io, 'Usage: ao3r read <url|id> [--refresh] [--via auto|opencli|http] [--format json|md|text] [--no-content]\n');
+    writeOut(io, 'Usage: ao3r read <url|id> [--refresh] [--via auto|stealthy|http] [--format json|md|text] [--no-content]\n');
     return 0;
   }
   const target = requireOnePositional(positional, 'read');
@@ -340,8 +340,8 @@ async function runStatus(positional, flags, io) {
       : limiter.retryAfterMs > 0
         ? `限频等待 ${Math.ceil(limiter.retryAfterMs / 1000)} 秒（下一次可抓取: ${limiter.nextAllowedAt}）`
         : '当前可发起下一次抓取',
-    `opencli 通道: ${status.channels.opencli.available ? `已安装适配器 (${status.channels.opencli.adapterPath})` : `未安装适配器 (${status.channels.opencli.adapterPath})`}`,
-    `http 通道: 可用（备选）`,
+    `stealthy 通道: ${status.channels.stealthy.available ? '可用' : '不可用'}（Scrapling StealthyFetcher · python: ${status.channels.stealthy.python}）`,
+    `http 通道: ${status.channels.http.available ? '可用' : '不可用'}（Scrapling Fetcher · TLS impersonation）`,
   ];
   writeOut(io, `${lines.join('\n')}\n`);
   return 0;
@@ -355,14 +355,22 @@ async function runSetup(positional, flags, io) {
   }
   requireNoPositional(positional, 'setup');
   const runtime = getRuntime(flags, io);
-  const result = await installAdapter({ targetPath: runtime.config.opencliAdapterPath });
+  const result = await checkScrapling(runtime.config);
+  const payload = {
+    ok: true,
+    available: true,
+    scraplingVersion: result.scraplingVersion,
+    python: result.python,
+    bridgePython: runtime.config.scraplingPython,
+    script: runtime.config.scraplingScript,
+  };
   if (format === 'json' || format === 'md') {
-    writeOut(io, `${JSON.stringify({ ok: true, adapterPath: result.targetPath, changed: result.changed }, null, 2)}\n`);
+    writeOut(io, `${JSON.stringify(payload, null, 2)}\n`);
     return 0;
   }
   writeOut(
     io,
-    `${result.changed ? '已安装' : '已是最新'} OpenCLI 适配器: ${result.targetPath}\n验证: opencli validate ao3\n`,
+    `Scrapling 可用: v${result.scraplingVersion} · Python ${result.python}\n桥接解释器: ${runtime.config.scraplingPython}\n脚本: ${runtime.config.scraplingScript}\n`,
   );
   return 0;
 }

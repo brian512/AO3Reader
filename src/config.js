@@ -1,5 +1,7 @@
+import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { AppError } from './errors.js';
 
 export const APP_NAME = 'AO3Reader';
@@ -8,11 +10,12 @@ export const APP_VERSION = '0.1.0';
 export const HARD_MIN_INTERVAL_MS = 6000;
 export const DEFAULT_MIN_INTERVAL_MS = 6000;
 export const DEFAULT_COOLDOWN_MS = 15 * 60 * 1000;
-export const DEFAULT_HTTP_TIMEOUT_MS = 30000;
-export const DEFAULT_OPENCLI_TIMEOUT_MS = 120000;
-export const DEFAULT_OPENCLI_CONNECT_TIMEOUT_SEC = 8;
+export const DEFAULT_SCRAPLING_TIMEOUT_MS = 60000;
 export const DEFAULT_PORT = 4173;
-export const FETCH_MODES = ['auto', 'opencli', 'http'];
+export const FETCH_MODES = ['auto', 'stealthy', 'http'];
+
+const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const VENV_PYTHON = path.join(REPO_ROOT, '.venv', 'bin', 'python');
 
 function intFromEnv(env, name, fallback, { min = 0, max = Number.MAX_SAFE_INTEGER, allowZero = false } = {}) {
   const raw = env[name];
@@ -27,11 +30,13 @@ function intFromEnv(env, name, fallback, { min = 0, max = Number.MAX_SAFE_INTEGE
   return value;
 }
 
-export function buildUserAgent(contact) {
-  const base = `${APP_NAME}/${APP_VERSION} (personal read-only archive; low-frequency)`;
-  const trimmed = String(contact || '').trim();
-  if (trimmed) return `${base} (+contact: ${trimmed})`;
-  return `${base} (+set AO3R_CONTACT to add contact)`;
+function boolFromEnv(env, name, fallback) {
+  const raw = env[name];
+  if (raw === undefined || raw === '') return fallback;
+  const value = String(raw).trim().toLowerCase();
+  if (['1', 'true', 'yes', 'on'].includes(value)) return true;
+  if (['0', 'false', 'no', 'off'].includes(value)) return false;
+  throw new AppError('CONFIG_ERROR', `${name} must be a boolean (1/0/true/false), got "${raw}"`);
 }
 
 export function loadConfig(env = process.env) {
@@ -54,27 +59,25 @@ export function loadConfig(env = process.env) {
     );
   }
 
-  const httpTimeoutMs = intFromEnv(env, 'AO3R_HTTP_TIMEOUT_MS', DEFAULT_HTTP_TIMEOUT_MS, {
-    min: 1000,
-    max: 120000,
-  });
-  const opencliTimeoutMs = intFromEnv(env, 'AO3R_OPENCLI_TIMEOUT_MS', DEFAULT_OPENCLI_TIMEOUT_MS, {
-    min: 5000,
-    max: 600000,
-  });
-  const opencliConnectTimeoutSec = intFromEnv(
+  const scraplingTimeoutMs = intFromEnv(
     env,
-    'AO3R_OPENCLI_CONNECT_TIMEOUT_SEC',
-    DEFAULT_OPENCLI_CONNECT_TIMEOUT_SEC,
-    { min: 1, max: 45 },
+    'AO3R_SCRAPLING_TIMEOUT_MS',
+    DEFAULT_SCRAPLING_TIMEOUT_MS,
+    { min: 5000, max: 300000 },
   );
-  const port = intFromEnv(env, 'AO3R_PORT', intFromEnv(env, 'PORT', DEFAULT_PORT, { min: 0, max: 65535, allowZero: true }), {
-    min: 0,
-    max: 65535,
-    allowZero: true,
-  });
+  const scraplingScript =
+    env.AO3R_SCRAPLING_SCRIPT || path.join(REPO_ROOT, 'scripts', 'scrapling_fetch.py');
+  const scraplingPython =
+    env.AO3R_SCRAPLING_PYTHON ||
+    (fs.existsSync(VENV_PYTHON) ? VENV_PYTHON : 'python3');
+
+  const port = intFromEnv(
+    env,
+    'AO3R_PORT',
+    intFromEnv(env, 'PORT', DEFAULT_PORT, { min: 0, max: 65535, allowZero: true }),
+    { min: 0, max: 65535, allowZero: true },
+  );
   const host = String(env.AO3R_HOST || '127.0.0.1').trim() || '127.0.0.1';
-  const contact = String(env.AO3R_CONTACT || '').trim();
 
   return {
     dataDir,
@@ -86,15 +89,16 @@ export function loadConfig(env = process.env) {
     lockTimeoutMs: 240000,
     lockStaleMs: 300000,
     fetchMode,
-    contact,
-    userAgent: buildUserAgent(contact),
-    httpTimeoutMs,
-    opencliBin: String(env.AO3R_OPENCLI_BIN || 'opencli'),
-    opencliAdapterPath:
-      env.AO3R_OPENCLI_ADAPTER_PATH ||
-      path.join(home, '.opencli', 'clis', 'ao3', 'page.js'),
-    opencliConnectTimeoutSec,
-    opencliTimeoutMs,
+    scraplingPython,
+    scraplingScript: path.resolve(scraplingScript),
+    scraplingTimeoutMs,
+    scraplingHeadless: boolFromEnv(env, 'AO3R_SCRAPLING_HEADLESS', true),
+    scraplingRealChrome: boolFromEnv(env, 'AO3R_SCRAPLING_REAL_CHROME', true),
+    scraplingDisableResources: boolFromEnv(env, 'AO3R_SCRAPLING_DISABLE_RESOURCES', true),
+    scraplingSolveCloudflare: boolFromEnv(env, 'AO3R_SCRAPLING_SOLVE_CLOUDFLARE', true),
+    scraplingImpersonate: String(env.AO3R_SCRAPLING_IMPERSONATE || 'chrome').trim() || 'chrome',
+    scraplingProxy: String(env.AO3R_SCRAPLING_PROXY || '').trim(),
+    scraplingUserAgent: String(env.AO3R_SCRAPLING_USERAGENT || '').trim(),
     port,
     host,
     appVersion: APP_VERSION,

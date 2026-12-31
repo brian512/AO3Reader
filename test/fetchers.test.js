@@ -1,28 +1,44 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs/promises';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import {
-  createHttpFetcher,
-  createOpencliFetcher,
+  checkScrapling,
+  createScraplingFetcher,
   detectHtmlBlock,
-  http2Request,
-  parseBrowserEvalResult,
+  parseBridgeOutput,
   parseRetryAfter,
 } from '../src/fetchers.js';
 
-const httpConfig = { userAgent: 'AO3Reader/test (+contact: test@example.org)', httpTimeoutMs: 3000 };
-const opencliConfig = {
-  opencliBin: 'opencli',
-  opencliAdapterPath: '/tmp/fake-ao3-page.js',
-  opencliTimeoutMs: 5000,
-  opencliConnectTimeoutSec: 3,
+const here = path.dirname(fileURLToPath(import.meta.url));
+const bridgeScriptSource = await fs.readFile(
+  path.join(here, '..', 'scripts', 'scrapling_fetch.py'),
+  'utf8',
+);
+
+const bridgeConfig = {
+  scraplingPython: '/fake/python',
+  scraplingScript: '/fake/scrapling_fetch.py',
+  scraplingTimeoutMs: 5000,
+  scraplingHeadless: true,
+  scraplingRealChrome: true,
+  scraplingDisableResources: true,
+  scraplingSolveCloudflare: false,
+  scraplingImpersonate: 'chrome',
+  scraplingProxy: '',
+  scraplingUserAgent: '',
 };
 
-const okResponse = (url) => ({
-  status: 200,
-  headers: { 'content-type': 'text/html' },
-  body: '<html><div id="workskin">ok</div></html>',
-  finalUrl: url,
-});
+const okPayload = (overrides = {}) =>
+  JSON.stringify({
+    ok: true,
+    status: 200,
+    url: 'https://archiveofourown.org/works/1?view_full_work=true&view_adult=true',
+    html: '<html><div id="workskin">ok</div></html>',
+    headers: { 'content-type': 'text/html' },
+    ...overrides,
+  });
 
 test('detectHtmlBlock distinguishes real work pages from block pages', () => {
   assert.equal(
@@ -44,203 +60,206 @@ test('detectHtmlBlock distinguishes real work pages from block pages', () => {
   assert.ok(parsed >= 3000 && parsed <= 6000);
 });
 
-test('http fetcher returns html and maps 429/403/404/5xx and network errors', async () => {
-  let captured = null;
-  const ok = createHttpFetcher(httpConfig, {
-    requestImpl: async (url, options) => {
-      captured = { url, options };
-      return okResponse(url);
-    },
-  });
-  const result = await ok.fetch('https://archiveofourown.org/works/1?view_full_work=true');
-  assert.match(result.html, /workskin/);
-  assert.equal(captured.options.headers['user-agent'], httpConfig.userAgent);
-  assert.equal(captured.options.timeoutMs, 3000);
-  assert.equal(result.via, 'http');
+test('Scrapling bridge script hard-disables retries and restricts AO3 hosts', () => {
+  const retriesMatches = bridgeScriptSource.match(/"retries":\s*1/g) || [];
+  assert.equal(retriesMatches.length, 2, 'both StealthyFetcher and Fetcher must pass retries=1');
+  assert.match(bridgeScriptSource, /archiveofourown\.org/);
+  assert.match(bridgeScriptSource, /StealthyFetcher/);
+  assert.match(bridgeScriptSource, /Fetcher\.get/);
+  assert.match(bridgeScriptSource, /--check/);
+});
 
-  const makeFetcher = (status, body = '', headers = {}) =>
-    createHttpFetcher(httpConfig, {
-      requestImpl: async (url) => ({ status, body, headers, finalUrl: url }),
+test('Scrapling fetcher supports stealthy and http modes and passes bridge env', async () => {
+  const calls = [];
+  const makeFetcher = (mode, payload = okPayload()) =>
+    createScraplingFetcher(bridgeConfig, {
+      mode,
+      existsSyncImpl: () => true,
+      execImpl: async (file, args, options) => {
+        calls.push({ file, args, options });
+        return { stdout: `Scrapling log line\n${payload}`, stderr: 'INFO: fetched' };
+      },
     });
 
+  const stealthy = makeFetcher('stealthy');
+  assert.equal(stealthy.available(), true);
+  const target = 'https://archiveofourown.org/works/1?view_full_work=true&view_adult=true';
+  const stealthyResult = await stealthy.fetch(target);
+  assert.equal(stealthyResult.via, 'stealthy');
+  assert.match(stealthyResult.html, /workskin/);
+  assert.equal(calls[0].file, '/fake/python');
+  assert.deepEqual(calls[0].args, ['/fake/scrapling_fetch.py', 'stealthy', target]);
+  assert.equal(calls[0].options.env.AO3R_SCRAPLING_TIMEOUT_MS, '5000');
+  assert.equal(calls[0].options.env.AO3R_SCRAPLING_HEADLESS, '1');
+  assert.equal(calls[0].options.env.AO3R_SCRAPLING_REAL_CHROME, '1');
+  assert.equal(calls[0].options.env.AO3R_SCRAPLING_DISABLE_RESOURCES, '1');
+  assert.equal(calls[0].options.env.AO3R_SCRAPLING_SOLVE_CLOUDFLARE, '0');
+  assert.equal(calls[0].options.env.AO3R_SCRAPLING_IMPERSONATE, 'chrome');
+  assert.equal(calls[0].options.env.PYTHONIOENCODING, 'utf-8');
+
+  const httpFetcher = createScraplingFetcher(
+    { ...bridgeConfig, scraplingProxy: 'http://proxy:8080', scraplingUserAgent: 'TestUA/1.0' },
+    {
+      mode: 'http',
+      existsSyncImpl: () => true,
+      execImpl: async (file, args, options) => {
+        calls.push({ file, args, options });
+        return { stdout: okPayload(), stderr: '' };
+      },
+    },
+  );
+  const httpResult = await httpFetcher.fetch(target);
+  assert.equal(httpResult.via, 'http');
+  assert.deepEqual(calls[1].args, ['/fake/scrapling_fetch.py', 'http', target]);
+  assert.equal(calls[1].options.env.AO3R_SCRAPLING_PROXY, 'http://proxy:8080');
+  assert.equal(calls[1].options.env.AO3R_SCRAPLING_USERAGENT, 'TestUA/1.0');
+
+  const missing = createScraplingFetcher(bridgeConfig, {
+    mode: 'stealthy',
+    existsSyncImpl: () => false,
+  });
+  assert.equal(missing.available(), false);
   await assert.rejects(
-    makeFetcher(429, 'slow down', { 'retry-after': '180' }).fetch('https://archiveofourown.org/works/1'),
+    missing.fetch(target),
+    (error) => error.code === 'SCRAPLING_UNAVAILABLE' && error.exitCode === 7,
+  );
+});
+
+test('Scrapling fetcher maps HTTP statuses and block pages', async () => {
+  const make = (payload) =>
+    createScraplingFetcher(bridgeConfig, {
+      mode: 'http',
+      existsSyncImpl: () => true,
+      execImpl: async () => ({ stdout: payload, stderr: '' }),
+    }).fetch('https://archiveofourown.org/works/1');
+
+  await assert.rejects(
+    make(okPayload({ status: 429, html: 'slow down', headers: { 'retry-after': '180' } })),
     (error) => error.code === 'RATE_LIMITED' && error.retryAfterMs === 180000 && error.exitCode === 3,
   );
   await assert.rejects(
-    makeFetcher(429, 'slow down', new Map([['retry-after', '60']])).fetch(
-      'https://archiveofourown.org/works/1',
-    ),
+    make(okPayload({ status: 429, html: 'slow down', headers: new Map([['retry-after', '60']]) })),
     (error) => error.code === 'RATE_LIMITED',
   );
   await assert.rejects(
-    makeFetcher(403, 'no').fetch('https://archiveofourown.org/works/1'),
-    (error) => error.code === 'PLATFORM_BLOCKED',
+    make(okPayload({ status: 403, html: 'no' })),
+    (error) => error.code === 'PLATFORM_BLOCKED' && error.exitCode === 4,
   );
   await assert.rejects(
-    makeFetcher(404, 'gone').fetch('https://archiveofourown.org/works/1'),
-    (error) => error.code === 'NOT_FOUND',
+    make(okPayload({ status: 404, html: 'gone' })),
+    (error) => error.code === 'NOT_FOUND' && error.exitCode === 5,
   );
   await assert.rejects(
-    makeFetcher(503, 'down').fetch('https://archiveofourown.org/works/1'),
+    make(okPayload({ status: 503, html: 'down' })),
     (error) => error.code === 'UPSTREAM_ERROR' && error.httpStatus === 502,
   );
   await assert.rejects(
-    makeFetcher(200, '<html><title>Just a moment...</title></html>').fetch(
-      'https://archiveofourown.org/works/1',
-    ),
+    make(okPayload({ status: 200, html: '<html><title>Just a moment...</title></html>' })),
     (error) => error.code === 'PLATFORM_BLOCKED',
   );
   await assert.rejects(
-    makeFetcher(200, '<html><body>Our systems think you may be a robot</body></html>').fetch(
-      'https://archiveofourown.org/works/1',
-    ),
+    make(okPayload({ status: 200, html: '<html><body>Our systems think you may be a robot</body></html>' })),
     (error) => error.code === 'RATE_LIMITED',
   );
   await assert.rejects(
-    makeFetcher(500, 'boom').fetch('https://archiveofourown.org/works/1'),
-    (error) => error.code === 'UPSTREAM_ERROR',
-  );
-
-  const failing = createHttpFetcher(httpConfig, {
-    requestImpl: async () => {
-      throw new TypeError('socket hang up');
-    },
-  });
-  await assert.rejects(
-    failing.fetch('https://archiveofourown.org/works/1'),
-    (error) => error.code === 'FETCH_FAILED' && error.exitCode === 1,
-  );
-  const timingOut = createHttpFetcher(httpConfig, {
-    requestImpl: async () => {
-      const error = new Error('AO3 request timed out after 3000 ms');
-      error.code = 'ETIMEDOUT';
-      throw error;
-    },
-  });
-  await assert.rejects(
-    timingOut.fetch('https://archiveofourown.org/works/1'),
-    (error) => error.code === 'FETCH_FAILED' && /timed out/.test(error.message),
+    make(okPayload({ status: 200, html: '   ' })),
+    (error) => error.code === 'SCRAPLING_FAILED',
   );
 });
 
-test('http2Request rejects non-https URLs before connecting', async () => {
-  await assert.rejects(
-    http2Request('http://archiveofourown.org/works/1', {
-      connectImpl: () => {
-        throw new Error('should not connect');
-      },
-    }),
-    /only supports https/,
-  );
-});
-
-test('opencli fetcher drives browser open/eval/close and parses HTML payload', async () => {
-  const calls = [];
-  const fetcher = createOpencliFetcher(opencliConfig, {
-    existsSyncImpl: () => true,
-    execImpl: async (file, args, options) => {
-      calls.push({ file, args, options });
-      if (args[2] === 'open') {
-        return { stdout: JSON.stringify({ url: args[3], page: 'page-1' }), stderr: '' };
-      }
-      if (args[2] === 'eval') {
-        return {
-          stdout: `notice line\n${JSON.stringify({
-            url: 'https://archiveofourown.org/works/1?view_full_work=true&view_adult=true',
-            title: 'T',
-            html: '<div id="workskin">ok</div>',
-          })}`,
-          stderr: '',
-        };
-      }
-      return { stdout: '', stderr: '' };
-    },
-  });
-  assert.equal(fetcher.available(), true);
-  const target = 'https://archiveofourown.org/works/1?view_full_work=true&view_adult=true';
-  const result = await fetcher.fetch(target);
-  assert.equal(result.via, 'opencli');
-  assert.match(result.html, /workskin/);
-  assert.equal(result.pageTitle, 'T');
-  assert.equal(calls.length, 3);
-  const session = calls[0].args[1];
-  assert.match(session, /^ao3r-/);
-  assert.equal(calls[0].file, 'opencli');
-  assert.deepEqual(calls[0].args, ['browser', session, 'open', target, '--window', 'background']);
-  assert.equal(calls[1].args[0], 'browser');
-  assert.equal(calls[1].args[1], session);
-  assert.equal(calls[1].args[2], 'eval');
-  assert.match(calls[1].args[3], /documentElement/);
-  assert.deepEqual(calls[2].args, ['browser', session, 'close']);
-  assert.equal(calls[0].options.env.OPENCLI_BROWSER_CONNECT_TIMEOUT, '3');
-  assert.match(calls[0].options.env.OPENCLI_BROWSER_COMMAND_TIMEOUT, /^\d+$/);
-
-  const missing = createOpencliFetcher(opencliConfig, { existsSyncImpl: () => false });
-  assert.equal(missing.available(), false);
-  await assert.rejects(
-    missing.fetch('https://archiveofourown.org/works/1'),
-    (error) => error.code === 'OPENCLI_UNAVAILABLE',
-  );
-
-  const rejectOpenWith = (error) => {
-    let closeCalls = 0;
-    const f = createOpencliFetcher(opencliConfig, {
+test('Scrapling bridge failures are classified (unavailable, timeout, spawn errors, bad output)', async () => {
+  const failWith = (payload) =>
+    createScraplingFetcher(bridgeConfig, {
+      mode: 'stealthy',
       existsSyncImpl: () => true,
-      execImpl: async (file, args) => {
-        if (args[2] === 'close') closeCalls += 1;
+      execImpl: async () => ({ stdout: payload, stderr: '' }),
+    }).fetch('https://archiveofourown.org/works/1');
+
+  await assert.rejects(
+    failWith(JSON.stringify({ ok: false, error: { kind: 'unavailable', message: 'ModuleNotFoundError: scrapling' } })),
+    (error) => error.code === 'SCRAPLING_UNAVAILABLE' && error.exitCode === 7,
+  );
+  await assert.rejects(
+    failWith(JSON.stringify({ ok: false, error: { kind: 'argument', message: 'Only AO3 URLs allowed' } })),
+    (error) => error.code === 'INVALID_ARGUMENT',
+  );
+  await assert.rejects(
+    failWith(JSON.stringify({ ok: false, error: { kind: 'timeout', message: 'Timeout 5000ms exceeded' } })),
+    (error) => error.code === 'SCRAPLING_FAILED' && /timeout/.test(error.message),
+  );
+  await assert.rejects(
+    failWith(JSON.stringify({ ok: false, error: { kind: 'browser_unavailable', message: "Executable doesn't exist" } })),
+    (error) => error.code === 'SCRAPLING_FAILED',
+  );
+  await assert.rejects(
+    failWith(JSON.stringify({ ok: false, error: { kind: 'fetch_error', message: 'HTTP 429 Too Many Requests' } })),
+    (error) => error.code === 'RATE_LIMITED',
+  );
+  await assert.rejects(
+    failWith(JSON.stringify({ ok: false, error: { kind: 'fetch_error', message: '403 Forbidden' } })),
+    (error) => error.code === 'PLATFORM_BLOCKED',
+  );
+  await assert.rejects(failWith('not json'), (error) => error.code === 'SCRAPLING_FAILED');
+
+  const spawnFail = (error) =>
+    createScraplingFetcher(bridgeConfig, {
+      mode: 'stealthy',
+      existsSyncImpl: () => true,
+      execImpl: async () => {
         throw error;
       },
-    });
-    return f.fetch('https://archiveofourown.org/works/1').catch((err) => {
-      err.closeCalls = closeCalls;
-      throw err;
-    });
-  };
+    }).fetch('https://archiveofourown.org/works/1');
 
   await assert.rejects(
-    rejectOpenWith(Object.assign(new Error('spawn opencli ENOENT'), { code: 'ENOENT' })),
-    (error) => error.code === 'OPENCLI_UNAVAILABLE' && error.exitCode === 7 && error.closeCalls === 0,
+    spawnFail(Object.assign(new Error('spawn /fake/python ENOENT'), { code: 'ENOENT' })),
+    (error) => error.code === 'SCRAPLING_UNAVAILABLE',
   );
   await assert.rejects(
-    rejectOpenWith(
-      Object.assign(new Error('command failed'), {
-        stderr: 'Browser Bridge extension is not connected',
+    spawnFail(
+      Object.assign(new Error('child process failed'), {
+        stdout: JSON.stringify({ ok: false, error: { kind: 'timeout', message: 'timed out after 5000ms' } }),
       }),
     ),
-    (error) => error.code === 'OPENCLI_UNAVAILABLE',
+    (error) => error.code === 'SCRAPLING_FAILED',
   );
   await assert.rejects(
-    rejectOpenWith(Object.assign(new Error('command failed'), { stderr: 'HTTP 429 Too Many Requests' })),
-    (error) => error.code === 'RATE_LIMITED',
-  );
-  await assert.rejects(
-    rejectOpenWith(Object.assign(new Error('command failed'), { stderr: '403 Forbidden' })),
-    (error) => error.code === 'PLATFORM_BLOCKED',
-  );
-  await assert.rejects(
-    rejectOpenWith(Object.assign(new Error('command failed'), { stderr: 'unexpected selector failure' })),
-    (error) => error.code === 'OPENCLI_FAILED',
+    spawnFail(Object.assign(new Error('killed by timeout'), { killed: true, stderr: 'stuck' })),
+    (error) => error.code === 'SCRAPLING_FAILED' && /timed out/.test(error.message),
   );
 
-  // If eval fails after open succeeded, the browser session is still closed.
-  let closed = false;
-  const evalFailure = createOpencliFetcher(opencliConfig, {
+  assert.deepEqual(parseBridgeOutput('{"ok":true}'), { ok: true });
+  assert.deepEqual(parseBridgeOutput('log line\n{"ok":true}'), { ok: true });
+  assert.throws(() => parseBridgeOutput('not json'));
+});
+
+test('checkScrapling verifies runtime via bridge --check', async () => {
+  let captured = null;
+  const result = await checkScrapling(bridgeConfig, {
     existsSyncImpl: () => true,
-    execImpl: async (file, args) => {
-      if (args[2] === 'open') return { stdout: '{"url":"x","page":"p"}', stderr: '' };
-      if (args[2] === 'eval') throw Object.assign(new Error('eval failed'), { stderr: 'boom' });
-      if (args[2] === 'close') closed = true;
-      return { stdout: '', stderr: '' };
+    execImpl: async (file, args, options) => {
+      captured = { file, args, options };
+      return {
+        stdout: JSON.stringify({ ok: true, scraplingVersion: '0.5.4', python: '3.11.15' }),
+        stderr: '',
+      };
     },
   });
-  await assert.rejects(
-    evalFailure.fetch('https://archiveofourown.org/works/1'),
-    (error) => error.code === 'OPENCLI_FAILED',
-  );
-  assert.equal(closed, true);
+  assert.equal(result.scraplingVersion, '0.5.4');
+  assert.deepEqual(captured.args, ['/fake/scrapling_fetch.py', '--check']);
+  assert.equal(captured.file, '/fake/python');
 
-  assert.deepEqual(parseBrowserEvalResult('{"a":1}'), { a: 1 });
-  assert.deepEqual(parseBrowserEvalResult('log line\n{"html":"x"}'), { html: 'x' });
-  assert.throws(() => parseBrowserEvalResult('not json'));
+  await assert.rejects(
+    checkScrapling(bridgeConfig, {
+      existsSyncImpl: () => true,
+      execImpl: async () => ({
+        stdout: JSON.stringify({ ok: false, error: { kind: 'unavailable', message: 'No module named scrapling' } }),
+        stderr: '',
+      }),
+    }),
+    (error) => error.code === 'SCRAPLING_UNAVAILABLE',
+  );
+  await assert.rejects(
+    checkScrapling(bridgeConfig, { existsSyncImpl: () => false }),
+    (error) => error.code === 'SCRAPLING_UNAVAILABLE',
+  );
 });

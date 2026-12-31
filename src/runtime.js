@@ -1,7 +1,7 @@
 import { loadConfig } from './config.js';
 import { createCache } from './cache.js';
 import { RateLimiter } from './rate-limit.js';
-import { createHttpFetcher, createOpencliFetcher } from './fetchers.js';
+import { createScraplingFetcher } from './fetchers.js';
 import { createService } from './service.js';
 
 export function createRuntime(env = process.env, overrides = {}) {
@@ -18,8 +18,8 @@ export function createRuntime(env = process.env, overrides = {}) {
       lockStaleMs: config.lockStaleMs,
     });
   const fetchers = overrides.fetchers || {
-    http: createHttpFetcher(config),
-    opencli: createOpencliFetcher(config),
+    stealthy: createScraplingFetcher(config, { mode: 'stealthy' }),
+    http: createScraplingFetcher(config, { mode: 'http' }),
   };
   const service =
     overrides.service ||

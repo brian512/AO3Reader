@@ -112,25 +112,34 @@ test('CLI returns typed JSON errors and stable exit codes', async (t) => {
   assert.ok(coolingErr.error.retryAt);
 });
 
-test('CLI setup installs the private adapter idempotently', async (t) => {
+test('CLI setup checks the Scrapling bridge runtime', async (t) => {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'ao3r-setup-'));
   t.after(() => fs.rm(dir, { recursive: true, force: true }));
-  const target = path.join(dir, 'clis', 'ao3', 'page.js');
+  const fakeScript = path.join(dir, 'scrapling_fetch.py');
+  await fs.writeFile(fakeScript, '# bridge placeholder\n');
+  const fakePython = path.join(dir, 'fake-python');
+  await fs.writeFile(
+    fakePython,
+    '#!/bin/sh\nprintf \'%s\\n\' \'{"ok":true,"scraplingVersion":"0.5.4","python":"3.11.15"}\'\n',
+    { mode: 0o755 },
+  );
   const env = {
     AO3R_DATA_DIR: path.join(dir, 'data'),
-    AO3R_OPENCLI_ADAPTER_PATH: target,
+    AO3R_SCRAPLING_PYTHON: fakePython,
+    AO3R_SCRAPLING_SCRIPT: fakeScript,
   };
 
-  const first = makeIo(env);
-  assert.equal(await runCli(['setup', '--json'], first), 0);
-  const firstOut = JSON.parse(first.out());
-  assert.equal(firstOut.changed, true);
-  assert.equal(firstOut.adapterPath, target);
-  const installed = await fs.readFile(target, 'utf8');
-  assert.match(installed, /site: 'ao3'/);
-  assert.match(installed, /name: 'page'/);
+  const okIo = makeIo(env);
+  assert.equal(await runCli(['setup', '--json'], okIo), 0);
+  const okOut = JSON.parse(okIo.out());
+  assert.equal(okOut.ok, true);
+  assert.equal(okOut.available, true);
+  assert.equal(okOut.scraplingVersion, '0.5.4');
+  assert.equal(okOut.bridgePython, fakePython);
+  assert.equal(okOut.script, fakeScript);
 
-  const second = makeIo(env);
-  assert.equal(await runCli(['setup', '--json'], second), 0);
-  assert.equal(JSON.parse(second.out()).changed, false);
+  const missingIo = makeIo({ ...env, AO3R_SCRAPLING_PYTHON: path.join(dir, 'no-such-python') });
+  assert.equal(await runCli(['setup', '--json'], missingIo), 7);
+  const missingErr = JSON.parse(missingIo.err());
+  assert.equal(missingErr.error.code, 'SCRAPLING_UNAVAILABLE');
 });

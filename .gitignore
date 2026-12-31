@@ -5,3 +5,7 @@ data/
 *.log
 *.tmp
 web-articles/
+
+.venv/
+__pycache__/
+*.pyc

@@ -38,7 +38,7 @@ AO3 上的一个作品页，URL 形如 `https://archiveofourown.org/works/<id>`�
 所有章节的正文文本 Markdown，含 `## 章节标题`、列表/引用/链接/表格等基本结构，以及作品级 `## End Notes`（若存在）。**不包含**作品标题 H1、摘要、作者 start notes、标签/统计（这些在 `meta.json`）；WebUI 复制/下载会在前面补 `# 标题`。
 
 ### 元数据（meta.json）
-`workId`、`url`、`canonicalUrl`、`title`、`authors`、`fandoms`、`rating`、`warnings`、`categories`、`relationships`、`characters`、`tags`、`language`、`words`、`chaptersText`、`chapterCount`、`publishedChapters`、`totalChapters`、`published`、`updated`、`summary`、`notes`、`endNotes`、`stats`、`chapterList`，以及抓取溯源 `fetchedAt`、`fetchedVia`、`fallback`、`fetchedUrl`。字段表见 [`docs/ARCHITECTURE.md`](./docs/ARCHITECTURE.md)。
+`workId`、`url`、`canonicalUrl`、`title`、`authors`、`fandoms`、`rating`、`warnings`、`categories`、`relationships`、`characters`、`tags`、`language`、`words`、`chaptersText`、`chapterCount`、`publishedChapters`、`totalChapters`、`published`、`updated`、`summary`、`notes`、`endNotes`、`stats`、`chapterList`，以及抓取溯源 `fetchedAt`、`fetchedVia`（`stealthy` / `http`，旧缓存可能保留历史值）、`fallback`、`fetchedUrl`。字段表见 [`docs/ARCHITECTURE.md`](./docs/ARCHITECTURE.md)。
 
 ### 缓存命中（Cache Hit）
 请求 `read` 且非 `refresh` 时，若 `works/<workId>/` 已完整存在，直接返回缓存结果（`fromCache: true`、`fetchedVia: "cache"`）。缓存命中**不经过限频器、不发网络请求**。
@@ -52,18 +52,21 @@ AO3 上的一个作品页，URL 形如 `https://archiveofourown.org/works/<id>`�
 ## 抓取与限频
 
 ### 抓取通道（Fetch Channel）
-真正向 AO3 发起请求的实现，共两个：
-- **opencli 通道**：驱动 `opencli browser <session> open <url> --window background` → `eval` 取 `document.documentElement.outerHTML` → `close`，经 OpenCLI 浏览器桥接复用真实 Chrome 会话取原始 HTML；优先通道。
-- **HTTP 通道**：Node `node:http2` 直连（不依赖 Node `fetch` 的 HTTP/1.1），诚实 `User-Agent`（可由 `AO3R_CONTACT` 加联系方式）；备选通道，能快速识别 429。
+真正向 AO3 发起请求的实现，由 Python 桥接调用 Scrapling，共两个模式：
+- **stealthy 通道**：Scrapling `StealthyFetcher.fetch`（真实 Chrome / bundled Chromium + 反检测；`solve_cloudflare=True` 解决 AO3 的 Cloudflare 托管挑战；`disable_resources=True` 减少页面子资源请求）；优先通道。
+- **http 通道**：Scrapling `Fetcher.get`（curl_cffi 的浏览器 TLS/请求头伪装，无浏览器）；备选通道；在 Cloudflare 挑战下返回 403，此时不降级重试而是 `PLATFORM_BLOCKED` 冷却。
 
-### opencli 私有适配器（ao3 page）
-`adapters/ao3/page.js`（安装到 `~/.opencli/clis/ao3/page.js`）。只接受 `/works/<id>`，通过 `page.goto` 打开作品页并返回 `{url,title,html}`；不搜索、不重试、不管限频。当前它的存在同时作为 opencli 通道「已配置」标记（`available()` 检查该文件），也可手动执行 `opencli ao3 page <url> -f json`；自动抓取因 OpenCLI 1.8.7 adapter surface 在 AO3 上报 `Navigation rejected.` 而改走 `opencli browser` 子命令（browser surface 正常）。若未来 OpenCLI 修复 adapter surface，可切回单命令适配器通道（见 ROADMAP Open Questions）。
+### Scrapling 桥接（scrapling_fetch.py）
+`scripts/scrapling_fetch.py` 是 Node 与 Scrapling 之间的子进程桥接：`<python> scripts/scrapling_fetch.py <stealthy|http> <url>`，stdout 输出单个 JSON（`{ok:true,status,url,html,headers,elapsedMs}` 或 `{ok:false,error:{kind,message}}`），Scrapling 日志走 stderr。`--check` 用于 `ao3r setup` 检查运行时。**Scrapling 自带重试在桥接里固定 `retries=1`、`retry_delay=0`**，限频只由 AO3Reader 的 RateLimiter 控制。`AO3R_SCRAPLING_PYTHON` 默认优先项目 `.venv/bin/python`。
+
+### Cloudflare 托管挑战（"Shields are up!"）
+AO3 通过 Cloudflare 对部分网络/客户端返回 403 HTML 挑战页（标题 "Shields are up!"，含 `window._cf_chl_opt` / `Enable JavaScript and cookies to continue`）。纯 HTTP `Fetcher` 无法通过；`StealthyFetcher` 需 `solve_cloudflare=True`（默认开启）自动求解，实测约 18 秒。挑战页会被识别为 `PLATFORM_BLOCKED`（403）或由 `solve_cloudflare` 解决后返回正常页面。
 
 ### 安全降级（Fallback）
-`auto` 模式下 opencli 通道出现 `OPENCLI_UNAVAILABLE`（桥接未连接/未安装/opencli 缺失）或 `OPENCLI_FAILED` 时，不立即直连，而是回到 RateLimiter 重新排队等待一个完整 `minIntervalMs` 槽位后再尝试 HTTP 通道。`RATE_LIMITED`、`PLATFORM_BLOCKED`、`LOGIN_REQUIRED`、`NOT_FOUND`、`PARSE_ERROR` 不降级重试。详情见 [`docs/solutions/integration-issues/opencli-browser-bridge-fallback.md`](./docs/solutions/integration-issues/opencli-browser-bridge-fallback.md)。
+`auto` 模式下 stealthy 通道出现 `SCRAPLING_FAILED`（超时/浏览器启动失败/取页失败等）时，不立即改走 http，而是回到 RateLimiter 重新排队等待一个完整 `minIntervalMs` 槽位后再尝试 http 通道。`SCRAPLING_UNAVAILABLE`（Python/Scrapling 依赖缺失）、`RATE_LIMITED`、`PLATFORM_BLOCKED`、`LOGIN_REQUIRED`、`NOT_FOUND`、`PARSE_ERROR` 不降级重试。详情见 [`docs/solutions/integration-issues/scrapling-ao3-fetch.md`](./docs/solutions/integration-issues/scrapling-ao3-fetch.md)。
 
 ### 限频槽位（Rate Slot）
-一次真实网络尝试的许可。`RateLimiter.waitForSlot` 在持有文件锁时检查：必须已过冷却期，且距 `lastAttemptAtMs` 至少 `minIntervalMs`（默认 6000 ms，硬下限）。获得槽位时先把当前时间写进 `state.json` 再发请求，因此进程崩溃/重启也不会缩短间隔。缓存命中不占槽位。
+一次真实网络尝试的许可。`RateLimiter.waitForSlot` 在持有文件锁时检查：必须已过冷却期，且距 `lastAttemptAtMs` 至少 `minIntervalMs`（默认 6000 ms，硬下限）。获得槽位时先把当前时间写进 `state.json` 再发请求，因此进程崩溃/重启也不会缩短间隔。缓存命中不占槽位。Scrapling 关闭内置重试，保证一个槽位只对应一次请求。
 
 ### 最小间隔（Min Interval）
 两次真实请求开始时间的最小差值，`AO3R_MIN_INTERVAL_MS` 默认 6000；配置小于 6000 直接报 `CONFIG_ERROR`。
@@ -77,12 +80,12 @@ AO3 上的一个作品页，URL 形如 `https://archiveofourown.org/works/<id>`�
 ## 边界与错误
 
 ### Typed Error
-`src/errors.js` 的 `AppError`，带稳定 `code`、CLI 退出码与 HTTP 状态码；主要码：`INVALID_URL/INVALID_ARGUMENT`(2)、`RATE_LIMITED`(3)、`PLATFORM_BLOCKED`(4)、`NOT_FOUND`(5)、`LOGIN_REQUIRED`(6)、`OPENCLI_UNAVAILABLE`(7)、`UPSTREAM_ERROR/FETCH_FAILED/PARSE_ERROR`(1)。详见 [`docs/ARCHITECTURE.md`](./docs/ARCHITECTURE.md)。
+`src/errors.js` 的 `AppError`，带稳定 `code`、CLI 退出码与 HTTP 状态码；主要码：`INVALID_URL/INVALID_ARGUMENT`(2)、`RATE_LIMITED`(3)、`LOCK_TIMEOUT`(3)、`PLATFORM_BLOCKED`(4)、`NOT_FOUND`(5)、`LOGIN_REQUIRED`(6)、`SCRAPLING_UNAVAILABLE`(7)、`SCRAPLING_FAILED`/`UPSTREAM_ERROR`/`PARSE_ERROR`(1)。详见 [`docs/ARCHITECTURE.md`](./docs/ARCHITECTURE.md)。
 
 ## Flagged ambiguities
 
-- **「缓存」**：`opencli` 的 `OPENCLI_CACHE_DIR` 只存抓包/浏览器状态；本项目说「缓存」一律指 AO3Reader 内容缓存（`~/.ao3reader/works/`）。
+- **「缓存」**：本项目说「缓存」一律指 AO3Reader 内容缓存（`~/.ao3reader/works/`）；不是 Scrapling / 浏览器的临时 profile 或安装缓存。
 - **「正文」**：不含作品标题、摘要、start notes、元数据；含章节标题与作品级 End Notes。章节级 notes/summary 目前不保存（见 ROADMAP P2-04）。
 - **「read」**：`ao3r read` 的语义是「确保作品在本地缓存中并返回」——可能命中缓存，不一定发生网络请求；要强制请求用 `--refresh`。
-- **「opencli 通道」**：当前指 `opencli browser <session> open/eval/close` 浏览器桥接取原始 HTML（原始导航为 `opencli web read` 产出的整页 Markdown 噪声多、缺结构化字段，已否决）；私有适配器 `opencli ao3 page` 保留为手动单命令与配置标记，因 OpenCLI 1.8.7 adapter surface 在 AO3 导航被拒而暂不作为自动抓取路径。
-- **「限频」vs「冷却」**：限频是最小间隔 + 单并发；冷却是 429/403 后的一段时间直接拒绝请求。两者都由 `RateLimiter` 管理但触发条件不同。
+- **「stealthy / http」**：是 Scrapling 的两个 fetcher 模式名称，不是旧版 OpenCLI/http2 实现；OpenCLI 集成已按用户要求移除。
+- **「限频」vs「冷却」**：限频是最小间隔 + 单并发 + 关闭内置重试；冷却是 429/403 后的一段时间直接拒绝请求。两者都由 `RateLimiter` 管理但触发条件不同。

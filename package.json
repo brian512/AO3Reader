@@ -10,8 +10,7 @@
   "scripts": {
     "start": "node bin/ao3r.js serve",
     "test": "node --test",
-    "setup": "node scripts/install-adapter.js",
-    "validate:adapter": "opencli validate ao3"
+    "setup": "sh scripts/setup-scrapling.sh"
   },
   "engines": {
     "node": ">=22"

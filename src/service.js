@@ -6,25 +6,24 @@ import { AppError, toAppError } from './errors.js';
 import { parseWorkRef } from './url.js';
 import { parseWorkHtml } from './parser.js';
 import { detectHtmlBlock } from './fetchers.js';
-import { APP_VERSION } from './config.js';
+import { APP_VERSION, FETCH_MODES } from './config.js';
 
-const FALLBACKABLE = new Set(['OPENCLI_UNAVAILABLE', 'OPENCLI_FAILED']);
+const FALLBACKABLE = new Set(['SCRAPLING_FAILED']);
 
 export function createService({ config, cache, limiter, fetchers, clock = () => new Date(), logger = null }) {
+  const stealthyFetcher = fetchers.stealthy;
   const httpFetcher = fetchers.http;
-  const opencliFetcher = fetchers.opencli;
 
   function availableChannels(mode) {
-    const list = [];
-    if (mode === 'opencli') {
-      list.push('opencli');
-    } else if (mode === 'http') {
-      list.push('http');
-    } else {
-      if (opencliFetcher?.available?.()) list.push('opencli');
-      list.push('http');
-    }
-    return list;
+    if (mode === 'stealthy') return ['stealthy'];
+    if (mode === 'http') return ['http'];
+    // auto: stealthy Scrapling browser first, HTTP TLS-impersonation fallback.
+    // SCRAPLING_UNAVAILABLE (runtime missing) is not fallbackable because both
+    // channels need Scrapling; SCRAPLING_FAILED falls back after a full slot.
+    if (stealthyFetcher && httpFetcher) return ['stealthy', 'http'];
+    if (stealthyFetcher) return ['stealthy'];
+    if (httpFetcher) return ['http'];
+    return [];
   }
 
   async function loadCached(workId) {
@@ -36,8 +35,11 @@ export function createService({ config, cache, limiter, fetchers, clock = () => 
   async function ensureWork(input, { refresh = false, via = null } = {}) {
     const ref = parseWorkRef(input);
     const mode = via || config.fetchMode || 'auto';
-    if (!['auto', 'opencli', 'http'].includes(mode)) {
-      throw new AppError('INVALID_ARGUMENT', `Fetch mode must be auto, opencli or http, got "${mode}"`);
+    if (!FETCH_MODES.includes(mode)) {
+      throw new AppError(
+        'INVALID_ARGUMENT',
+        `Fetch mode must be ${FETCH_MODES.join(', ')}, got "${mode}"`,
+      );
     }
 
     if (!refresh) {
@@ -57,13 +59,13 @@ export function createService({ config, cache, limiter, fetchers, clock = () => 
 
       const channels = availableChannels(mode);
       if (!channels.length) {
-        throw new AppError('OPENCLI_UNAVAILABLE', 'No fetch channel is available.');
+        throw new AppError('SCRAPLING_UNAVAILABLE', 'No fetch channel is configured.');
       }
 
       let lastError = null;
       for (let index = 0; index < channels.length; index += 1) {
         const channelName = channels[index];
-        const fetcher = channelName === 'opencli' ? opencliFetcher : httpFetcher;
+        const fetcher = channelName === 'stealthy' ? stealthyFetcher : httpFetcher;
         await limiter.waitForSlot({ via: channelName });
         try {
           const fetched = await fetcher.fetch(ref.canonicalUrl);
@@ -111,20 +113,18 @@ export function createService({ config, cache, limiter, fetchers, clock = () => 
           await limiter.recordOutcome({
             via: channelName,
             outcome:
-              channelName === 'opencli' && appError.code === 'OPENCLI_UNAVAILABLE'
-                ? 'channel_unavailable'
-                : 'error',
+              appError.code === 'SCRAPLING_UNAVAILABLE' ? 'channel_unavailable' : 'error',
             code: appError.code,
           });
           const canFallback =
             mode === 'auto' &&
-            channelName === 'opencli' &&
+            channelName === 'stealthy' &&
             index < channels.length - 1 &&
             FALLBACKABLE.has(appError.code);
           if (canFallback) {
             lastError = appError;
             logger?.warn?.(
-              `[ao3r] opencli channel failed (${appError.code}: ${appError.message}); waiting one rate slot before falling back to http`,
+              `[ao3r] ${channelName} channel failed (${appError.code}: ${appError.message}); waiting one rate slot before falling back to http`,
             );
             continue;
           }
@@ -160,11 +160,14 @@ export function createService({ config, cache, limiter, fetchers, clock = () => 
       worksCount: works.length,
       limiter: limiterStatus,
       channels: {
-        opencli: {
-          available: Boolean(opencliFetcher?.available?.()),
-          adapterPath: config.opencliAdapterPath,
+        stealthy: {
+          available: Boolean(stealthyFetcher?.available?.()),
+          python: config.scraplingPython,
+          script: config.scraplingScript,
         },
-        http: { available: true },
+        http: {
+          available: Boolean(httpFetcher?.available?.()),
+        },
       },
     };
   }

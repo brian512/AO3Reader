@@ -35,7 +35,7 @@ test('Web server serves UI and JSON API with cache and CSRF guards', async (t) =
       return { html: fixture, finalUrl: url, via: 'http' };
     },
   };
-  const opencliFetcher = {
+  const stealthyFetcher = {
     available: () => false,
     fetch: async () => {
       throw new Error('not available');
@@ -45,7 +45,7 @@ test('Web server serves UI and JSON API with cache and CSRF guards', async (t) =
     config,
     cache,
     limiter,
-    fetchers: { http: httpFetcher, opencli: opencliFetcher },
+    fetchers: { http: httpFetcher, stealthy: stealthyFetcher },
   });
   const { server, url } = await startServer({ service, config, port: 0, host: '127.0.0.1' });
   t.after(async () => {
@@ -78,7 +78,8 @@ test('Web server serves UI and JSON API with cache and CSRF guards', async (t) =
   assert.equal(status.worksCount, 0);
   assert.equal(status.limiter.minIntervalMs, 6000);
   assert.equal(status.channels.http.available, true);
-  assert.equal(status.channels.opencli.available, false);
+  assert.equal(status.channels.stealthy.available, false);
+  assert.equal(typeof status.channels.stealthy.python, 'string');
   const emptyList = await (await fetch(`${url}/api/works`)).json();
   assert.equal(emptyList.ok, true);
   assert.equal(emptyList.count, 0);

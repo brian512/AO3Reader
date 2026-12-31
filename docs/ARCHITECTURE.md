@@ -5,7 +5,7 @@ audience: ai-agent
 ---
 # 架构与数据流（agent 速览）
 
-**代码真源：** `src/service.js`（编排）、`src/rate-limit.js`（限频/锁）、`src/fetchers.js`（通道与错误分类）、`src/parser.js`（AO3 解析）、`src/cache.js`（存储）、`src/server.js` + `public/`（WebUI/API）、`src/cli.js`（CLI）、`src/url.js` / `src/config.js` / `src/errors.js`（领域/配置/错误）、`adapters/ao3/page.js`（OpenCLI 适配器）。文档是导航图，如果与代码不一致以代码为准并更新本文。
+**代码真源：** `src/service.js`（编排）、`src/rate-limit.js`（限频/锁）、`src/fetchers.js`（Scrapling 通道封装与错误分类）、`scripts/scrapling_fetch.py`（Scrapling 子进程桥接）、`src/parser.js`（AO3 解析）、`src/cache.js`（存储）、`src/server.js` + `public/`（WebUI/API）、`src/cli.js`（CLI）、`src/url.js` / `src/config.js` / `src/errors.js`（领域/配置/错误）、`scripts/setup-scrapling.sh`（`.venv` 依赖安装）。文档是导航图，如果与代码不一致以代码为准并更新本文。
 
 ## 一、端到端脑图
 
@@ -21,10 +21,10 @@ flowchart TD
   LOCK --> RECHECK{锁内复查缓存}
   RECHECK -->|已存在且非 refresh| HIT
   RECHECK -->|仍需抓取| SLOT[RateLimiter.waitForSlot<br/>写 lastAttemptAtMs 占位]
-  SLOT --> OPENCLI[OpencliFetcher<br/>opencli browser session<br/>open / eval / close]
-  OPENCLI -->|成功| PARSE
-  OPENCLI -->|OPENCLI_UNAVAILABLE/OPENCLI_FAILED<br/>且 mode=auto| SLOT
-  SLOT --> HTTP[HttpFetcher<br/>node:http2 + 诚实 User-Agent]
+  SLOT --> STEALTHY[ScraplingFetcher stealthy<br/>python scripts/scrapling_fetch.py stealthy url<br/>StealthyFetcher + solve_cloudflare]
+  STEALTHY -->|成功| PARSE
+  STEALTHY -->|SCRAPLING_FAILED 且 mode=auto| SLOT
+  SLOT --> HTTP[ScraplingFetcher http<br/>Fetcher.get TLS impersonation]
   HTTP --> PARSE[parseWorkHtml<br/>检测错误页 + 元数据 + 章节 Markdown]
   PARSE -->|成功| SAVE[cache.save 原子写 content.md/meta.json]
   SAVE --> DONE[返回 work + fetchedVia + fallback]
@@ -47,7 +47,7 @@ stateDiagram-v2
   RecordAttempt --> Fetching: state.lastAttemptAtMs = now, outcome=in_flight
   Fetching --> SaveCache: 成功解析
   Fetching --> RecordCooldown: RATE_LIMITED / PLATFORM_BLOCKED
-  Fetching --> FallbackOrError: OPENCLI_UNAVAILABLE/FAILED 且 auto
+  Fetching --> FallbackOrError: SCRAPLING_FAILED 且 auto
   FallbackOrError --> WaitInterval: 重新排队（再等一个完整槽位）
   FallbackOrError --> [*]: 其他错误直接抛出
   SaveCache --> [*]: outcome=ok
@@ -58,46 +58,55 @@ stateDiagram-v2
 1. 任何真实网络尝试开始前，都在持有 `fetch.lock` 时把 `lastAttemptAtMs` 写入 `state.json`。
 2. 连续两次尝试开始时间差 ≥ `minIntervalMs`（默认 6000，硬下限 6000）。
 3. 缓存命中不获取锁、不等待、不写 `state.json`。
-4. 429/403 只进入冷却，不自动重试；后续请求在 `waitForSlot` 快速失败。
-5. `--via auto` 下 opencli 失败降级到 HTTP 时必须重新调用 `waitForSlot`，不会连发两次。
-6. 锁内会二次检查缓存：两个并发请求同一未缓存作品时只抓一次。
+4. Scrapling 内置重试在 Python 桥接里固定关闭（`retries=1, retry_delay=0`），一个限频槽位只对应一次请求。
+5. 429/403 只进入冷却，不自动重试；后续请求在 `waitForSlot` 快速失败。
+6. `--via auto` 下 stealthy 出现 `SCRAPLING_FAILED` 降级到 http 时必须重新调用 `waitForSlot`，不会连发两次。
+7. 锁内会二次检查缓存：两个并发请求同一未缓存作品时只抓一次。
 
-### 抓取错误分类（`src/fetchers.js` → `src/service.js`）
+### 抓取错误分类（`src/fetchers.js` + `scripts/scrapling_fetch.py` → `src/service.js`）
 
 | 来源 | 条件 | AppError code | 退出码 | 是否 auto 降级 |
 |------|------|---------------|--------|----------------|
-| HTTP | status 429 / 页面级 robot 文本 | `RATE_LIMITED` | 3 | 否（进冷却） |
-| HTTP | status 403 / Cloudflare challenge | `PLATFORM_BLOCKED` | 4 | 否（进冷却） |
-| HTTP | status 404 | `NOT_FOUND` | 5 | 否 |
-| HTTP | 其他非 2xx / 超时 / 网络异常 | `UPSTREAM_ERROR` / `FETCH_FAILED` | 1 | 否 |
-| opencli 调用 | ENOENT / bridge not connected / extension / daemon 等 | `OPENCLI_UNAVAILABLE` | 7 | 是（等一个槽位后 HTTP） |
-| opencli 调用 | 超时 / 其他子进程失败 | `OPENCLI_FAILED` | 1 | 是 |
-| opencli 调用/返回 | 消息或 HTML 显示 429/robot | `RATE_LIMITED` | 3 | 否 |
-| opencli 调用/返回 | 消息或 HTML 显示 403/challenge | `PLATFORM_BLOCKED` | 4 | 否 |
+| 桥接进程 | Python 解释器/桥接脚本不存在、kind=`unavailable`（Scrapling 未安装） | `SCRAPLING_UNAVAILABLE` | 7 | 否（两通道都依赖 Scrapling） |
+| 桥接进程 | kind=`argument`（非 AO3 URL 等） | `INVALID_ARGUMENT` | 2 | 否 |
+| 桥接进程/返回 | kind=`browser_unavailable` / `timeout` / `fetch_error`，或超时/取页异常 | `SCRAPLING_FAILED` | 1 | 是（仅 stealthy→http，且重新等一个槽位） |
+| Scrapling 响应 | status 429 / 页面级 robot 文本 | `RATE_LIMITED` | 3 | 否（进冷却） |
+| Scrapling 响应 | status 403（含 Cloudflare "Shields are up!" 挑战） | `PLATFORM_BLOCKED` | 4 | 否（进冷却） |
+| Scrapling 响应 | status 404 | `NOT_FOUND` | 5 | 否 |
+| Scrapling 响应 | 其他非 2xx | `UPSTREAM_ERROR` | 1 | 否 |
 | 解析 | restricted / 登录墙 | `LOGIN_REQUIRED` | 6 | 否 |
 | 解析 | 404 / Page Not Found / 删除 | `NOT_FOUND` | 5 | 否 |
 | 解析 | 无 `#workskin` / 无章节正文 / 成人确认页 | `PARSE_ERROR` / `UPSTREAM_ERROR` | 1 | 否 |
 
-`--via opencli` 时不做任何降级；`--via http` 只走 HTTP；`auto` 仅当 opencli 适配器文件存在时先走 opencli（`available()` 检查适配器文件是否存在）。
+`--via stealthy` / `--via http` 时不做任何降级；`auto` 依次尝试 `stealthy`、`http`，但仅 `SCRAPLING_FAILED` 允许降级。
 
 ## 三、模块与文件
 
 | 文件 | 关键导出 / 职责 |
 |------|----------------|
 | `src/url.js` | `parseWorkRef(input)`：数字 id、`/works/<id>`、`/works/<id>/chapters/<cid>` 或 `https://archiveofourown.org/...`；白名单域名；拒绝 `/works/search`、`/tags/...`、`/downloads/` 等；输出 `{workId, sourceUrl, canonicalUrl}` |
-| `src/config.js` | `loadConfig(env)`：默认值、`AO3R_MIN_INTERVAL_MS >= 6000` 校验、`userAgent` 构造（含 `AO3R_CONTACT`）、路径、端口、适配器路径 |
-| `src/errors.js` | `AppError(code, message, {retryAtMs, retryAfterMs, details})`、`toAppError`、退出码/HTTP 状态映射、`toResponseJSON()` |
+| `src/config.js` | `loadConfig(env)`：默认值、`AO3R_MIN_INTERVAL_MS >= 6000` 校验、Scrapling 解释器/脚本路径、超时、headless/realChrome/disableResources/solveCloudflare/impersonate/proxy/userAgent、端口 |
+| `src/errors.js` | `AppError(code, message, {retryAtMs, retryAfterMs, details})`、`toAppError`、退出码/HTTP 状态映射、`toResponseJSON()`；错误码含 `SCRAPLING_UNAVAILABLE`(7)、`SCRAPLING_FAILED`(1) |
 | `src/parser.js` | `parseHtml`、`parseWorkHtml(html,{workId})`、`htmlToMarkdown`、`textOf`、`findAll/findFirst`；错误页检测 |
 | `src/cache.js` | `createCache(dataDir)` → `get/save/list/has/dirFor`；临时文件 + rename 原子写 |
 | `src/rate-limit.js` | `RateLimiter`：`withLock`, `waitForSlot`, `recordOutcome`, `status` |
-| `src/fetchers.js` | `createHttpFetcher(config,{requestImpl})` 使用 `http2Request`（Node `node:http2`，跟随重定向，status 映射）；`createOpencliFetcher(config,{execImpl,existsSyncImpl})` 驱动 `opencli browser <session> open <url> --window background` → `eval` 取 `{url,title,html}` → `close`（session 名 `ao3r-<uuid8>`；open 失败不额外 close）；`detectHtmlBlock`、`parseRetryAfter`、`parseBrowserEvalResult` |
-| `src/service.js` | `createService({config,cache,limiter,fetchers,clock})` → `ensureWork/getWork/listWorks/readContent/status` |
+| `src/fetchers.js` | `createScraplingFetcher(config,{mode:'stealthy'\|'http',execImpl,existsSyncImpl})`：检查桥接脚本/解释器是否存在，子进程调用 `<python> <script> <mode> <canonicalUrl>`，解析 JSON、映射 status/challenge/robot 与错误 kind；`checkScrapling(config,{...})` 执行 `--check`；`detectHtmlBlock`、`parseRetryAfter`、`parseBridgeOutput` |
+| `scripts/scrapling_fetch.py` | 子进程桥接：`StealthyFetcher.fetch`（`headless`, `real_chrome`, `timeout` ms, `retries=1`, `retry_delay=0`, `disable_resources`, `solve_cloudflare`, 可选 `proxy`/`extra_headers`）或 `Fetcher.get`（`timeout` s, `retries=1`, `retry_delay=0`, `impersonate`, `stealthy_headers=True`, 可选 `proxy`/`headers`）；stdout 单个 JSON，日志走 stderr；校验 URL 仅允许 AO3 `/works/` |
+| `scripts/setup-scrapling.sh` | `npm run setup`：`python3 -m venv .venv` + `.venv/bin/pip install "scrapling[fetchers]"` |
+| `src/service.js` | `createService({config,cache,limiter,fetchers,clock,logger})` → `ensureWork/getWork/listWorks/readContent/status`；通道列表 `stealthy`/`http`；降级仅对 `SCRAPLING_FAILED` |
 | `src/runtime.js` | `createRuntime(env, overrides)` 装配 config/cache/limiter/fetchers/service |
 | `src/server.js` | `createServer({service,publicDir})`、`startServer({service,config,port,host})` |
-| `src/cli.js` | `runCli(argv, io)`：命令解析、`--format`、`--via`、`--refresh`、`--no-content`；错误输出 |
-| `src/adapter-install.js` | `installAdapter({targetPath})` 复制 `adapters/ao3/page.js` 并幂等判断 |
-| `adapters/ao3/page.js` | OpenCLI 私有适配器：`site:'ao3', name:'page', strategy: COOKIE, browser:true, navigateBefore:false`；参数 `url`；columns `url,title,html`。**必须保留 `navigateBefore:false`**：OpenCLI 对 COOKIE+domain 默认会先预导航到 `https://archiveofourown.org`，会额外发一次不受限频器管理的 AO3 首页请求。当前自动抓取**不走** adapter surface（OpenCLI 1.8.7 在 AO3 上报 `Navigation rejected.`），改走 `opencli browser` 子命令；适配器文件仍由 `npm run setup` 安装，并作为 `OpencliFetcher.available()` 的配置标记/手动命令。详见 `docs/solutions/integration-issues/opencli-browser-surface-navigation.md` |
+| `src/cli.js` | `runCli(argv, io)`：命令解析、`--format`、`--via`、`--refresh`、`--no-content`、`setup` 检查 Scrapling；错误输出 |
 | `public/*` | `index.html` 结构；`style.css`（浅/深色变量、响应式）；`app.js`（书架/阅读器/状态轮询）；`markdown.js`（纯函数安全渲染，可单测） |
+
+### Node ↔ Python 桥接协议
+
+- 调用：`<python> scripts/scrapling_fetch.py <stealthy|http> <canonicalUrl>`；环境变量传递配置：`AO3R_SCRAPLING_TIMEOUT_MS`、`AO3R_SCRAPLING_HEADLESS`、`AO3R_SCRAPLING_REAL_CHROME`、`AO3R_SCRAPLING_DISABLE_RESOURCES`、`AO3R_SCRAPLING_SOLVE_CLOUDFLARE`、`AO3R_SCRAPLING_IMPERSONATE`、`AO3R_SCRAPLING_PROXY`、`AO3R_SCRAPLING_USERAGENT`、`PYTHONIOENCODING=utf-8`。
+- 成功 stdout：`{ok:true,status,url,html,headers:{retry-after?,content-type?,location?},elapsedMs}`。
+- 失败 stdout：`{ok:false,error:{kind,message}}`；`kind ∈ unavailable | argument | browser_unavailable | timeout | fetch_error`。
+- Node 侧子进程超时为 `scraplingTimeoutMs + 15000`；Python 侧 `StealthyFetcher` 的 timeout 用毫秒、`Fetcher` 用秒。
+- Scrapling 日志走 stderr；Node `parseBridgeOutput` 仍容错前置日志行。`--check` 输出 `{ok:true,scraplingVersion,python}` 或 `{ok:false,error}`。
+- 默认 `solve_cloudflare=True`：AO3 在风控网络返回 403 Cloudflare 托管挑战（"Shields are up!"，含 `_cf_chl_opt`），StealthyFetcher 求解后返回正常作品页（实测约 18 秒）；纯 `Fetcher`（http 模式）在挑战下返回 403 → `PLATFORM_BLOCKED`。
 
 ## 四、存储布局与数据 schema
 
@@ -130,13 +139,13 @@ stateDiagram-v2
 | `stats` | object | `{comments,kudos,bookmarks,hits}`（number\|null） |
 | `chapterList` | array | `[{index,title,chars}]`，`chars` 为章节 Markdown 长度 |
 | `fetchedAt` | ISO string | 抓取时间（service 注入的 clock） |
-| `fetchedVia` | `"opencli"` \| `"http"` | 实际成功的通道 |
-| `fallback` | boolean | 是否由 opencli 降级到 http |
+| `fetchedVia` | `"stealthy"` \| `"http"` | 实际成功的 Scrapling 模式（旧缓存可能保留历史值如 `"opencli"`） |
+| `fallback` | boolean | 是否由 stealthy 降级到 http |
 | `fetchedUrl` | string | 通道返回的最终 URL（可能含重定向） |
 | `contentFile` | string | 固定 `"content.md"` |
 | `contentChars` | number | `content` 字符串长度（UTF-16 code unit） |
 
-`state.json` 字段：`schemaVersion`、`lastAttemptAtMs`、`lastVia`、`lastOutcome`（`in_flight` / `ok` / `error` / `rate_limited` / `blocked` / `channel_unavailable`）、`lastErrorCode`、`cooldownUntilMs`、`cooldownCode`、`updatedAtMs`。`status()` 对外转换为 ISO 时间与 `retryAfterMs`。
+`state.json` 字段：`schemaVersion`、`lastAttemptAtMs`、`lastVia`（`stealthy` / `http`）、`lastOutcome`（`in_flight` / `ok` / `error` / `rate_limited` / `blocked` / `channel_unavailable`）、`lastErrorCode`、`cooldownUntilMs`、`cooldownCode`、`updatedAtMs`。`status()` 对外转换为 ISO 时间与 `retryAfterMs`。
 
 ## 五、解析规则与选择器（`src/parser.js`）
 
@@ -165,24 +174,24 @@ stateDiagram-v2
 
 | 命令 | 作用 | 关键参数 / 输出 |
 |------|------|----------------|
-| `ao3r read <url\|id>` | 确保作品已缓存并返回（缓存优先） | `--refresh`、`--via auto\|opencli\|http`、`--format json\|md\|text`、`--no-content`；TTY 默认 `md`（stdout 仅正文，stderr 一行状态），非 TTY 默认 `json` |
+| `ao3r read <url\|id>` | 确保作品已缓存并返回（缓存优先） | `--refresh`、`--via auto\|stealthy\|http`、`--format json\|md\|text`、`--no-content`；TTY 默认 `md`（stdout 仅正文，stderr 一行状态），非 TTY 默认 `json` |
 | `ao3r list` | 列出本地书架（无正文） | 非 TTY 默认 `json` |
 | `ao3r show <id\|url>` | 只读元数据（不含正文） | 非 TTY 默认 `json` |
 | `ao3r cat <id\|url>` | 输出 `content.md` | 默认 `md`；`--json` 输出 `{ok,workId,content}` |
-| `ao3r status` | 数据目录、作品数、限频状态、通道可用性 | 不含 `AO3R_CONTACT` 值等敏感信息 |
+| `ao3r status` | 数据目录、作品数、限频状态、通道可用性 | `channels.stealthy{python,script,available}` / `channels.http`；不含敏感信息 |
 | `ao3r serve` | 启动 WebUI | `--port`、`--host` |
-| `ao3r setup` | 安装私有 OpenCLI 适配器（幂等） | 输出安装路径与 `changed` |
+| `ao3r setup` | 检查 Scrapling 运行时（调用桥接 `--check`） | 成功输出 `{ok:true,available:true,scraplingVersion,python,bridgePython,script}`；缺失抛 `SCRAPLING_UNAVAILABLE`(7) |
 
 - 全局：`--data-dir <dir>`、`-f/--format`、`--json`、`-h/--help`、`--version`。
 - 成功 JSON 形状：`{ok:true, ...}`；错误写到 **stderr**：`{"ok":false,"error":{"code","message","retryAt?","retryAfterSeconds?","details?"}}`，退出码：
-  - `0` 成功；`1` upstream/internal（`UPSTREAM_ERROR/FETCH_FAILED/PARSE_ERROR/OPENCLI_FAILED/INTERNAL/CACHE_CORRUPT`）；`2` 参数/配置（`INVALID_URL/INVALID_ARGUMENT/CONFIG_ERROR`）；`3` `RATE_LIMITED` / `LOCK_TIMEOUT`；`4` `PLATFORM_BLOCKED`；`5` `NOT_FOUND`；`6` `LOGIN_REQUIRED/RESTRICTED`；`7` `OPENCLI_UNAVAILABLE`。
+  - `0` 成功；`1` upstream/internal（`UPSTREAM_ERROR/FETCH_FAILED/PARSE_ERROR/SCRAPLING_FAILED/INTERNAL/CACHE_CORRUPT`）；`2` 参数/配置（`INVALID_URL/INVALID_ARGUMENT/CONFIG_ERROR`）；`3` `RATE_LIMITED` / `LOCK_TIMEOUT`；`4` `PLATFORM_BLOCKED`；`5` `NOT_FOUND`；`6` `LOGIN_REQUIRED/RESTRICTED`；`7` `SCRAPLING_UNAVAILABLE`。
 
 ## 七、Web API 与 WebUI（`src/server.js` + `public/`）
 
 | 方法 | 路径 | 请求 | 响应 |
 |------|------|------|------|
 | GET | `/`、`/app.js`、`/style.css`、`/markdown.js`、`/favicon.svg` | — | 静态资源（`public/`，拒绝路径穿越） |
-| GET | `/api/status` | — | `{ok:true, app, dataDir, fetchMode, worksCount, limiter:{...}, channels:{opencli,http}}` |
+| GET | `/api/status` | — | `{ok:true, app, dataDir, fetchMode, worksCount, limiter:{...}, channels:{stealthy:{available,python,script},http:{available}}}` |
 | GET | `/api/works` | — | `{ok:true, count, works:[meta...]}`（不含 content） |
 | GET | `/api/works/:id` | — | `{ok:true, work:{...meta, content}}`；无缓存 404 `NOT_FOUND`；非法 id 400 `INVALID_URL` |
 | POST | `/api/works` | JSON `{url, refresh?, via?}`，`Content-Type: application/json` | `{ok:true, fromCache, fetchedVia, fallback, work}`；错误映射见上表并在 `Retry-After` 出头 |
@@ -191,7 +200,7 @@ WebUI 防护：默认只绑定 `127.0.0.1`；POST 要求 JSON Content-Type（否
 
 ## 八、配置表（`src/config.js`）
 
-见 `README.md` 配置项表；实现要点：`AO3R_MIN_INTERVAL_MS` 最小 6000（低于直接 `CONFIG_ERROR`），`AO3R_FETCH_MODE` 仅 `auto|opencli|http`，`AO3R_PORT` 0–65535，`AO3R_HTTP_TIMEOUT_MS` 1000–120000，`AO3R_OPENCLI_TIMEOUT_MS` 5000–600000，`AO3R_OPENCLI_CONNECT_TIMEOUT_SEC` 1–45。`loadConfig` 抛 `AppError('CONFIG_ERROR')`。
+见 `README.md` 配置项表；实现要点：`AO3R_MIN_INTERVAL_MS` 最小 6000（低于直接 `CONFIG_ERROR`），`AO3R_FETCH_MODE` 仅 `auto|stealthy|http`，`AO3R_PORT` 0–65535，`AO3R_SCRAPLING_TIMEOUT_MS` 5000–300000；布尔变量接受 `1/0/true/false/yes/no/on/off`，非法值 `CONFIG_ERROR`；默认解释器为项目 `.venv/bin/python`（存在时）否则 `python3`；默认 `solve_cloudflare=true`、`real_chrome=true`、`headless=true`、`disable_resources=true`、`impersonate=chrome`。`loadConfig` 抛 `AppError('CONFIG_ERROR')`。
 
 ## 九、测试地图
 
@@ -200,22 +209,19 @@ WebUI 防护：默认只绑定 `127.0.0.1`；POST 要求 JSON Content-Type（否
 | `test/url.test.js` | 合法 id/URL/章节 URL；拒绝搜索/标签/下载/其他域名 |
 | `test/parser.test.js` | DOM 解析、实体、元数据、章节 Markdown、单章（含 `userstuff` 无 `module`）回退、restricted/not found/adult/robot 识别 |
 | `test/rate-limit.test.js` | 6s 间隔持久化、冷却 `Retry-After`、`PLATFORM_BLOCKED`、并发锁串行、陈旧锁清理 |
-| `test/fetchers.test.js` | HTML 阻断页检测、HTTP/2 通道状态映射（含 ETIMEDOUT）、opencli browser open/eval/close 流程与错误分类、close 清理 |
-| `test/adapter.test.js` | `ao3 page` 适配器静态防回归（`navigateBefore:false`、columns、单作品路径） |
-| `test/service.test.js` | 缓存命中不请求、refresh 等待、auto 降级重新排队、限频冷却不降级、解析级错误不重试 |
+| `test/fetchers.test.js` | HTML 阻断页检测、Scrapling 桥接脚本静态断言（两处 `retries=1`、AO3 host 校验）、stealthy/http 命令参数与 env、status 429/403/404/5xx/challenge/robot 映射、错误 kind 分类、spawn ENOENT、超时、`--check` |
+| `test/service.test.js` | 缓存命中不请求、refresh 等待、auto 降级（仅 `SCRAPLING_FAILED`）重新排队、`SCRAPLING_UNAVAILABLE` 不降级、限频冷却不降级、解析级错误不重试 |
 | `test/cache.test.js` | 原子保存/读取/列表、损坏缓存报告与列表跳过 |
-| `test/server.test.js` | 静态资源、CSP、API CRUD、缓存、CSRF/Content-Type 校验、404/400 |
-| `test/cli.test.js` | 缓存读取 JSON/Markdown、typed error 退出码、冷却快速失败、setup 幂等 |
+| `test/server.test.js` | 静态资源、CSP、API CRUD、缓存、CSRF/Content-Type 校验、404/400、status channels |
+| `test/cli.test.js` | 缓存读取 JSON/Markdown、typed error 退出码、冷却快速失败、`setup` 检查成功/缺失 |
 | `test/markdown.test.js` | XSS 转义、javascript 链接拦截、块级/行内渲染与表格 |
-| `test/config.test.js` | 默认值、env 解析、非法配置拒绝 |
+| `test/config.test.js` | 默认值、env 解析（Scrapling 布尔/数值/路径）、非法配置拒绝 |
 
 ## 延伸阅读
 
 - [`CONCEPTS.md`](../CONCEPTS.md) — 域词汇与已消解歧义
 - [`ROADMAP.md`](../ROADMAP.md) — 唯一进度真源与待办 P2-xx
-- [`docs/solutions/integration-issues/opencli-browser-bridge-fallback.md`](../solutions/integration-issues/opencli-browser-bridge-fallback.md) — 降级设计与「桥接错误 vs AO3 限流」分类
-- [`docs/solutions/integration-issues/opencli-browser-surface-navigation.md`](../solutions/integration-issues/opencli-browser-surface-navigation.md) — adapter surface `Navigation rejected.` 与 browser surface 方案
-- [`docs/solutions/integration-issues/ao3-http2-429-tarpit.md`](../solutions/integration-issues/ao3-http2-429-tarpit.md) — Node fetch HTTP/1.1 超时 vs HTTP/2 快速拿到 429
+- [`docs/solutions/integration-issues/scrapling-ao3-fetch.md`](../solutions/integration-issues/scrapling-ao3-fetch.md) — Scrapling 桥接、Cloudflare 托管挑战（`solve_cloudflare`）、`retries=1` 与错误分类
 - [`docs/solutions/parsing/single-chapter-work-body.md`](../solutions/parsing/single-chapter-work-body.md) — 单章作品 `div.userstuff` 无 `module` / 无 `chapter-N` 的解析回退
-- [`docs/brainstorms/2026-12-31-ao3-reader-requirements.md`](../brainstorms/2026-12-31-ao3-reader-requirements.md) — 需求与范围 origin
+- [`docs/brainstorms/2026-12-31-ao3-reader-requirements.md`](../brainstorms/2026-12-31-ao3-reader-requirements.md) — 需求与范围 origin（含改用 Scrapling 的修订）
 - [`docs/plans/2026-12-31-01-feature-ao3-reader-plan.md`](../plans/2026-12-31-01-feature-ao3-reader-plan.md) — 实施计划与验证记录

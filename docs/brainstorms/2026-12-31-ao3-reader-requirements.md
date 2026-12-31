@@ -38,7 +38,9 @@ audience: ai-agent + maintainer
 5. 同时提供 WebUI（供人交互）与 CLI（供 agent 调用，JSON 默认 + typed error + 稳定退出码）。
 6. 按 Vibe Coding 文档规范建立四份根文档 + `docs/`（ARCHITECTURE、brainstorms、plans、solutions）。
 
-实施后修订（2026-12-31）：OpenCLI 1.8.7 的 adapter surface 在 AO3 导航报 `Navigation rejected.`，主通道改为 `opencli browser <session> open/eval/close`（browser surface），私有适配器 `ao3 page` 保留为配置标记/手动命令；直连 HTTP 改用 `node:http2` 以在风控 IP 上快速拿到 429；解析器增加单章作品 `#chapters > div.userstuff` 回退。详见 `docs/solutions/` 与 `docs/ARCHITECTURE.md`。
+实施后修订（2026-12-31）：
+- 初版抓取曾评估并采用 OpenCLI 浏览器桥接（`opencli browser`）与 Node HTTP/2 直连，解决了 adapter surface `Navigation rejected.` 与 HTTP/1.1 挂起超时问题；解析器补充单章作品 `#chapters > div.userstuff` 回退。
+- **再次按用户要求改为 Scrapling 实现抓取**：移除 OpenCLI 适配器与 Node HTTP/2 通道，改为 Python 桥接 `scripts/scrapling_fetch.py` 调用 Scrapling 0.5.4（项目 `.venv`）。主通道 `stealthy` = `StealthyFetcher.fetch`（真实 Chrome + `solve_cloudflare=True`，解决 AO3 的 Cloudflare 托管挑战 "Shields are up!" 403 / `cf_chl_opt`）；备选 `http` = `Fetcher.get`（curl_cffi TLS 伪装，挑战下返回 403）。Scrapling 自带 `retries` 在桥接中固定为 1，限频仍由 AO3Reader RateLimiter 唯一控制。详见 `docs/solutions/integration-issues/scrapling-ao3-fetch.md` 与 `docs/ARCHITECTURE.md`。
 
 ## 范围边界（非目标）
 
@@ -50,7 +52,8 @@ audience: ai-agent + maintainer
 ## 风险与开放问题
 
 - AO3 页面结构改版 → 解析器选择器需要更新（`src/parser.js`，合成 fixture 可快速回归）。
-- opencli 升级可能改变适配器 API/浏览器桥接行为 → 当前适配器只用最小 API（`page.goto` + `page.evaluate`）；`opencli validate ao3` 作为最低校验。
-- 站方保留封禁权 → 用户自担风险；缓存别外传，保持低频。
-- 浏览器通道复用已登录 Chrome 会话可能看到 restricted 作品 → Open Question 1（ROADMAP），当前不主动登录、不提供账号功能。
+- Scrapling 升级可能改变 `StealthyFetcher`/`Fetcher` 参数或 Cloudflare 求解行为 → `scripts/scrapling_fetch.py` 隔离所有 Scrapling 调用，`ao3r setup` 做运行时检查；升级后需重跑 `node --test` 与一次低频实机验证。
+- 站方保留封禁权 → 用户自担风险；缓存别外传，保持低频；Scrapling 伪装仅用于减少误判，限频/冷却/关闭重试仍是硬约束。
+- Scrapling 默认使用临时空白浏览器 profile（不复用用户 Chrome 登录态）→ 不会看到 restricted 作品；持久 profile 复用 Cloudflare clearance 作为 ROADMAP P2-05 评估。
+- AO3 的 Cloudflare 托管挑战会返回 403（"Shields are up!"）→ 默认 `solve_cloudflare=true` 求解约 18 秒；`http` 通道无法通过挑战。
 - 原始 HTML 是否缓存（便于离线重解析）→ ROADMAP P2-02 deferred。
