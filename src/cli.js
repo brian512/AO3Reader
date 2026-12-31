@@ -9,6 +9,7 @@ import { parseWorkRef, isValidWorkId } from './url.js';
 import { createRuntime } from './runtime.js';
 import { checkScrapling } from './fetchers.js';
 import { ensureServeEnvironment } from './environment.js';
+import { exportWork, writeExportFile } from './exporter.js';
 import { startServer } from './server.js';
 
 const KNOWN_FLAGS = {
@@ -19,6 +20,8 @@ const KNOWN_FLAGS = {
   'no-content': { type: 'boolean' },
   format: { type: 'string' },
   via: { type: 'string' },
+  output: { type: 'string' },
+  type: { type: 'string' },
   port: { type: 'string' },
   host: { type: 'string' },
   'data-dir': { type: 'string' },
@@ -29,6 +32,7 @@ const COMMAND_FLAGS = {
   list: new Set(['json', 'help', 'format', 'data-dir']),
   show: new Set(['json', 'help', 'format', 'data-dir']),
   cat: new Set(['json', 'help', 'format', 'data-dir']),
+  export: new Set(['json', 'help', 'format', 'output', 'type', 'data-dir']),
   status: new Set(['json', 'help', 'format', 'data-dir']),
   setup: new Set(['json', 'help', 'format', 'data-dir']),
   serve: new Set(['help', 'port', 'host', 'data-dir']),
@@ -46,6 +50,7 @@ Commands:
   list               List saved works
   show <id>          Show metadata of a saved work
   cat <id>           Print saved chapter text as Markdown
+  export <id>        Export a cached work as a complete TXT file (or MD)
   status             Show cache, channel and rate-limit status
   serve              Start the local WebUI (default http://127.0.0.1:4173)
   setup              Check the Scrapling runtime (run "npm run setup" to install)
@@ -57,6 +62,8 @@ Options:
       --refresh         Re-fetch even when a cached copy exists (still rate-limited)
       --via <mode>      auto | stealthy | http (default: AO3R_FETCH_MODE or auto)
       --no-content      Omit content from "read --format json" output
+      --output, -o <p>  Output file path for "export" (default: <title>.txt in cwd)
+      --type <fmt>      Export file type: txt (default) | md
       --data-dir <dir>  Override AO3R_DATA_DIR / default ~/.ao3reader
       --port <n>        Port for serve (default 4173)
       --host <addr>     Host for serve (default 127.0.0.1)
@@ -88,6 +95,11 @@ function parseArgs(tokens) {
     if (token === '-f') {
       if (i + 1 >= tokens.length) throw new AppError('INVALID_ARGUMENT', '-f requires a format');
       flags.format = tokens[++i];
+      continue;
+    }
+    if (token === '-o') {
+      if (i + 1 >= tokens.length) throw new AppError('INVALID_ARGUMENT', '-o requires a file path');
+      flags.output = tokens[++i];
       continue;
     }
     if (token.startsWith('--')) {
@@ -317,6 +329,54 @@ async function runCat(positional, flags, io) {
   return 0;
 }
 
+async function runExport(positional, flags, io) {
+  const format = resolveFormat(flags, { ttyDefault: io.stdout.isTTY ? 'text' : 'json' });
+  if (flags.help) {
+    writeOut(
+      io,
+      'Usage: ao3r export <id|url> [--output <path>] [--type txt|md] [--format json|text]\n',
+    );
+    return 0;
+  }
+  const target = requireOnePositional(positional, 'export');
+  const type = String(flags.type || 'txt').toLowerCase();
+  if (type !== 'txt' && type !== 'md') {
+    throw new AppError('INVALID_ARGUMENT', '--type must be txt or md');
+  }
+  const ref = parseWorkRef(target);
+  const runtime = getRuntime(flags, io);
+  const work = await runtime.service.getWork(ref.workId);
+  if (!work) {
+    throw new AppError('NOT_FOUND', `Work ${ref.workId} is not cached yet. Run "ao3r read ${ref.workId}" first.`);
+  }
+  const exported = exportWork(work, type);
+  const targetPath = flags.output || exported.filename;
+  const savedPath = await writeExportFile(targetPath, exported.content);
+  const bytes = Buffer.byteLength(exported.content, 'utf8');
+  if (format === 'json' || format === 'md') {
+    writeOut(
+      io,
+      `${JSON.stringify(
+        {
+          ok: true,
+          workId: ref.workId,
+          title: work.title,
+          type: exported.format,
+          path: savedPath,
+          filename: exported.filename,
+          bytes,
+          chars: exported.content.length,
+        },
+        null,
+        2,
+      )}\n`,
+    );
+    return 0;
+  }
+  writeOut(io, `已导出 ${exported.format.toUpperCase()}: ${savedPath} (${bytes} 字节)\n`);
+  return 0;
+}
+
 async function runStatus(positional, flags, io) {
   const format = resolveFormat(flags, { ttyDefault: io.stdout.isTTY ? 'text' : 'json' });
   if (flags.help) {
@@ -470,6 +530,8 @@ export async function runCli(argv, io = {}) {
         return await runShow(positional, flags, context);
       case 'cat':
         return await runCat(positional, flags, context);
+      case 'export':
+        return await runExport(positional, flags, context);
       case 'status':
         return await runStatus(positional, flags, context);
       case 'setup':

@@ -107,6 +107,7 @@ stateDiagram-v2
 | `src/config.js` | `loadConfig(env)`：默认值、`AO3R_MIN_INTERVAL_MS >= 6000` 校验、Scrapling 解释器（`scraplingPython` 默认 `null`，由 `resolveScraplingPython` 自动选 `.venv/bin/python` 或 `.venv\Scripts\python.exe`，否则 `python3`/`python`）、`venvPythonPath(root, platform)`、脚本路径、超时、headless/realChrome/disableResources/solveCloudflare/impersonate/proxy/userAgent、端口 |
 | `src/errors.js` | `AppError(code, message, {retryAtMs, retryAfterMs, details})`、`toAppError`、退出码/HTTP 状态映射、`toResponseJSON()`；错误码含 `SCRAPLING_UNAVAILABLE`(7)、`SCRAPLING_FAILED`(1) |
 | `src/parser.js` | `parseHtml`、`parseWorkHtml(html,{workId})`、`htmlToMarkdown`、`textOf`、`findAll/findFirst`；错误页检测 |
+| `src/exporter.js` | `workToTxt`（元数据头+简介/注释+章节纯文本）、`workToMarkdown`、`markdownToPlainText`、`safeFilename`（Windows 非法字符/保留名/80 字符截断）、`exportWork(work,'txt'\|'md')`、`writeExportFile`；纯函数可单测 |
 | `src/cache.js` | `createCache(dataDir)` → `get/save/list/has/dirFor`；临时文件 + rename 原子写 |
 | `src/rate-limit.js` | `RateLimiter`：`withLock`, `waitForSlot`, `recordOutcome`, `status` |
 | `src/environment.js` | `ensureServeEnvironment(config,{env,log,warn,inspect,autoInstall,runInstall})`：启动环境检查、缺失项提示、自动运行安装器并复查、打印修复建议（不阻断 WebUI 启动）；`runSetupInstaller` 用 `process.execPath` 跨平台执行 `scripts/setup-scrapling.js`；`formatEnvironmentSummary`、`guidanceForIssue` |
@@ -199,6 +200,7 @@ stateDiagram-v2
 | `ao3r list` | 列出本地书架（无正文） | 非 TTY 默认 `json` |
 | `ao3r show <id\|url>` | 只读元数据（不含正文） | 非 TTY 默认 `json` |
 | `ao3r cat <id\|url>` | 输出 `content.md` | 默认 `md`；`--json` 输出 `{ok,workId,content}` |
+| `ao3r export <id\|url>` | 将缓存作品导出为完整 TXT（或 MD）文件 | `--output/-o <path>`（默认 cwd `<标题>.txt`）；`--type txt\|md`（默认 txt）；`--format json\|text`；只读缓存不触发网络；JSON 返回 `{ok,workId,title,type,path,filename,bytes,chars}` |
 | `ao3r status` | 数据目录、作品数、限频状态、通道可用性 | `channels.stealthy{python,script,available}` / `channels.http`；不含敏感信息 |
 | `ao3r serve` | 启动 WebUI | 启动前执行 `ensureServeEnvironment` 环境检查 + 缺失自动安装；`--port`、`--host` |
 | `ao3r setup` | 检查 Scrapling 运行时（调用桥接 `--check`） | 成功输出 `{ok:true,available:true,scraplingVersion,python,bridgePython,script,browser?}`；缺失抛 `SCRAPLING_UNAVAILABLE`(7) |
@@ -215,6 +217,7 @@ stateDiagram-v2
 | GET | `/api/status` | — | `{ok:true, app, dataDir, fetchMode, worksCount, limiter:{...}, channels:{stealthy:{available,python,script},http:{available}}}` |
 | GET | `/api/works` | — | `{ok:true, count, works:[meta...]}`（不含 content） |
 | GET | `/api/works/:id` | — | `{ok:true, work:{...meta, content}}`；无缓存 404 `NOT_FOUND`；非法 id 400 `INVALID_URL` |
+| GET | `/api/works/:id/export?format=txt\|md` | — | 附件下载：TXT 为 `text/plain; charset=utf-8` 完整元数据+章节纯文本；MD 为 `# 标题 + content.md`；`Content-Disposition` 含 ASCII fallback `ao3-<id>.<ext>` 与 RFC 5987 UTF-8 文件名；非法 format 400 `INVALID_ARGUMENT`，未缓存 404 |
 | POST | `/api/works` | JSON `{url, refresh?, via?}`，`Content-Type: application/json` | `{ok:true, fromCache, fetchedVia, fallback, work}`；错误映射见上表并在 `Retry-After` 出头 |
 
 WebUI 防护：默认只绑定 `127.0.0.1`；POST 要求 JSON Content-Type（否则 415）且若带 `Origin` 必须等于 `http://<Host>`（否则 403）；响应带 CSP（`default-src 'self'; script-src 'self'; style-src 'self'` 等）、`X-Content-Type-Options: nosniff`、`X-Frame-Options: DENY`、`Referrer-Policy: no-referrer`；API `Cache-Control: no-store`。前端 `public/markdown.js` 先 `escapeHtml` 再做有限 Markdown 替换，链接仅允许 `http(s)://`，正文 HTML 不会带入页面。
@@ -234,8 +237,9 @@ WebUI 防护：默认只绑定 `127.0.0.1`；POST 要求 JSON Content-Type（否
 | `test/environment.test.js` | `inspectEnvironment`（通过/缺失 Scrapling/浏览器/旧 Node/缺 Python/坏输出/Python 过旧）、`ensureServeEnvironment`（通过/自动安装并复查/`AO3R_AUTO_INSTALL=0`/安装失败）、安装器与脚本跨平台静态断言（Windows `Scripts`/`python.exe`/`scrapling.exe`/`py -3`、无 `/bin/sh`、无 `spawn('sh')`） |
 | `test/service.test.js` | 缓存命中不请求、refresh 等待、auto 降级（仅 `SCRAPLING_FAILED`）重新排队、`SCRAPLING_UNAVAILABLE` 不降级、限频冷却不降级、解析级错误不重试 |
 | `test/cache.test.js` | 原子保存/读取/列表、损坏缓存报告与列表跳过 |
-| `test/server.test.js` | 静态资源、CSP、API CRUD、缓存、CSRF/Content-Type 校验、404/400、status channels |
-| `test/cli.test.js` | 缓存读取 JSON/Markdown、typed error 退出码、冷却快速失败、`setup` 检查成功/缺失 |
+| `test/exporter.test.js` | Markdown→纯文本（标题/强调/链接/图片/表格/引用）、完整 TXT 头部与章节、MD 导出、非法格式、`safeFilename`（Windows 非法字符/保留名/长标题/中文）、`writeExportFile` |
+| `test/server.test.js` | 静态资源、CSP、API CRUD、缓存、CSRF/Content-Type 校验、404/400、status channels、TXT/MD 导出路由与 `Content-Disposition` |
+| `test/cli.test.js` | 缓存读取 JSON/Markdown、typed error 退出码、冷却快速失败、`setup` 检查成功/缺失、`export` TXT/MD/非法类型/未缓存 |
 | `test/markdown.test.js` | XSS 转义、javascript 链接拦截、块级/行内渲染与表格 |
 | `test/config.test.js` | 默认值、env 解析（Scrapling 布尔/数值/路径）、非法配置拒绝、macOS/Linux/Windows venv Python 路径 |
 

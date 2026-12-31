@@ -16,10 +16,11 @@
 | 启动环境 | `src/environment.js` | `ao3r serve` 启动前检查 Node/Python/Scrapling/浏览器，缺失时提示并自动运行安装器、复查、打印修复建议 |
 | 抓取桥接 | `scripts/scrapling_fetch.py` | 子进程调用 Scrapling `StealthyFetcher` / `Fetcher`，输出 JSON；`retries=1`；`--check` 环境探测 |
 | 解析 | `src/parser.js` | 轻量 DOM、元数据/章节抽取（含单章 `userstuff` 回退）、HTML→Markdown、错误页识别 |
+| 导出 | `src/exporter.js` | `workToTxt` / `workToMarkdown` / `exportWork` / `writeExportFile` / `safeFilename` / `markdownToPlainText`（纯函数 + 导出文件写盘；Windows 保留名/非法字符清洗） |
 | 缓存 | `src/cache.js` | `works/<id>/{meta.json,content.md}` 原子写、列表 |
 | 领域/配置 | `src/url.js` `src/config.js` `src/errors.js` | `/works/<id>` 范围校验、env 配置（最小间隔硬下限 6000、跨平台 venv Python 推导）、typed error |
 | 依赖安装 | `scripts/setup-scrapling.js` | `npm run setup`：跨平台 Node 脚本创建 `.venv`（macOS/Linux `bin/python`，Windows `Scripts/python.exe`）并安装 `scrapling[fetchers]` |
-| 测试 | `test/` | `node --test`，43 项，合成 fixture 不含真实作品正文 |
+| 测试 | `test/` | `node --test`，48 项，合成 fixture 不含真实作品正文 |
 
 ## 架构
 
@@ -30,7 +31,7 @@
 ## 常用命令
 
 ```bash
-node --test                          # 全量测试（当前 43 个）
+node --test                          # 全量测试（当前 48 个）
 npm test                             # 等价
 npm run setup                        # 跨平台 Node 安装器：创建 .venv 并安装 scrapling[fetchers]
 node bin/ao3r.js setup --json        # 检查 Scrapling 运行时（Python / Scrapling / 浏览器）
@@ -40,6 +41,7 @@ node bin/ao3r.js read <url|id> --format json --via http       # Scrapling TLS im
 node bin/ao3r.js list --json
 node bin/ao3r.js status --json
 node bin/ao3r.js cat <id>
+node bin/ao3r.js export <id> -o /tmp/work.txt --json   # 导出完整 TXT（仅从本地缓存读取）
 AO3R_DATA_DIR=/tmp/ao3r-smoke node bin/ao3r.js ...           # 用临时数据目录做冒烟，避免污染个人书架
 ```
 
@@ -58,7 +60,8 @@ AO3R_DATA_DIR=/tmp/ao3r-smoke node bin/ao3r.js ...           # 用临时数据�
 - **章节选择器不能只按 class。** 章节内部还有 `.chapter.preface` 也带 `chapter` class；必须匹配 `id="chapter-N"`。
 - **单章作品 #chapters 结构不同。** 新版 AO3 单章页是 `#chapters > h3.landmark + div.userstuff`，没有 `id="chapter-N"`，`userstuff` 也没有 `module` class；解析回退必须接受纯 `userstuff`（`test/parser.test.js` 覆盖）。
 - **`textOf` 会跳过 `<title>`/`<script>` 等标签。** 取文档 `<title>` 回退用 `rawTextOf`，不要用 `textOf`。
-- **`content.md` 只含章节正文 + `##` 标题 + `## End Notes`。** 标题、摘要、作者注释、标签、统计在 `meta.json`；复制/下载/`# title` 前置由调用方（CLI `cat` 只输出 content.md，WebUI 复制/下载会加 H1）。
+- **`content.md` 只含章节正文 + `##` 标题 + `## End Notes`。** 标题、摘要、作者注释、标签、统计在 `meta.json`；复制/下载/`# title` 前置由调用方（CLI `cat` 只输出 content.md，WebUI 复制/下载会加 H1）。导出 TXT 由 `src/exporter.js` 统一生成（元数据头 + 简介/注释 + Markdown→纯文本，去除 `##`/强调/链接/表格语法），CLI `export` 只读缓存不触发网络请求。
+- **导出文件名需兼容 Windows。** `safeFilename` 清洗 `\\/:*?"<>|` 与控制字符、Windows 保留名（CON/PRN/AUX/NUL/COM1-9/LPT1-9）、尾随点/空格并截断 80 字符；WebUI 下载走 `/api/works/:id/export` 的 `Content-Disposition`（ASCII fallback + RFC 5987 UTF-8 文件名）。
 - **缓存目录默认在 `~/.ao3reader`，不要在仓库内提交缓存。** `.gitignore` 已忽略 `data/`、`.venv/`、`__pycache__/`；不要改默认值到 repo 内，不要提交 `.venv`。
 - **降级诊断看 stderr。** `auto` 模式 stealthy 失败降级前会在 stderr 打印 `[ao3r] stealthy channel failed (...)`；排查 403/429 时先看这条原因，不要盲目清 `state.json` 冷却。
 - **Node ≥ 22 / Python ≥ 3.10。** Node 依赖原生 `fetch`、`AbortSignal.timeout`、`node:test`；Python 侧 Scrapling 0.5.4 在 `.venv`；没有 `npm install` 步骤。
@@ -72,6 +75,7 @@ AO3R_DATA_DIR=/tmp/ao3r-smoke node bin/ao3r.js ...           # 用临时数据�
 | `src/rate-limit.js` / `src/service.js` / `src/fetchers.js` | `docs/ARCHITECTURE.md` §数据流、§限频状态机、§错误映射；`README.md` 安全 FAQ |
 | `src/environment.js` / `scripts/setup-scrapling.js` / 启动环境检查 | `docs/ARCHITECTURE.md` §启动环境检查与 §配置表；`README.md` 快速开始/安全 FAQ；本文件「已知坑」 |
 | `scripts/scrapling_fetch.py` / Scrapling 模式与参数 | `docs/ARCHITECTURE.md` §抓取桥接协议与配置表；`README.md` 技术栈/配置项/安全 FAQ；`CONCEPTS.md`「抓取通道」 |
+| `src/exporter.js` / 导出格式（TXT/MD） | `docs/ARCHITECTURE.md` §导出规则与 Web API/CLI 表；`CONCEPTS.md`「导出 TXT」；`README.md` 功能/使用 |
 | `src/cache.js` / 缓存 schema（`meta.json` 字段） | `docs/ARCHITECTURE.md` §存储布局与字段表；`CONCEPTS.md`（如「正文」「元数据」口径变化） |
 | `src/server.js` / `public/*` | `docs/ARCHITECTURE.md` §Web API 表与 §WebUI 安全；`README.md` 安全 FAQ |
 | `src/cli.js` / `bin/ao3r.js` / 退出码 | `README.md` 快速开始；`docs/ARCHITECTURE.md` §CLI 表与退出码；本文件「常用命令」 |

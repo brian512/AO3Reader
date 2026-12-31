@@ -130,6 +130,36 @@ test('Web server serves UI and JSON API with cache and CSRF guards', async (t) =
   assert.equal(detail.ok, true);
   assert.match(detail.work.content, /Second ~~old~~ new/);
 
+  // TXT / MD export downloads
+  const txtExport = await fetch(`${url}/api/works/123456/export?format=txt`);
+  assert.equal(txtExport.status, 200);
+  assert.match(txtExport.headers.get('content-type'), /text\/plain/);
+  assert.match(txtExport.headers.get('content-disposition'), /attachment;/);
+  assert.match(
+    txtExport.headers.get('content-disposition'),
+    /filename\*=UTF-8''Paper%20Lanterns\.txt/,
+  );
+  const txtBody = await txtExport.text();
+  assert.match(txtBody, /^《Paper Lanterns》\n作者：one, two/);
+  assert.match(txtBody, /【简介】\nFirst line\. Second & more\./);
+  assert.match(txtBody, /Chapter 1: The Dock\n\nIt was cold & quiet\./);
+  assert.match(txtBody, /Chapter 2\n\nSecond old new\./);
+  assert.match(txtBody, /Thanks for reading\./);
+  assert.doesNotMatch(txtBody, /##|\*\*|~~/);
+
+  const mdExport = await fetch(`${url}/api/works/123456/export?format=md`);
+  assert.equal(mdExport.status, 200);
+  assert.match(mdExport.headers.get('content-type'), /text\/markdown/);
+  assert.match(await mdExport.text(), /^# Paper Lanterns\n\n## Chapter 1: The Dock/);
+
+  const badExportFormat = await fetch(`${url}/api/works/123456/export?format=pdf`);
+  assert.equal(badExportFormat.status, 400);
+  assert.equal((await badExportFormat.json()).error.code, 'INVALID_ARGUMENT');
+
+  const missingExport = await fetch(`${url}/api/works/999999/export?format=txt`);
+  assert.equal(missingExport.status, 404);
+  assert.equal((await missingExport.json()).error.code, 'NOT_FOUND');
+
   const notCached = await fetch(`${url}/api/works/999999`);
   assert.equal(notCached.status, 404);
   assert.equal((await notCached.json()).error.code, 'NOT_FOUND');

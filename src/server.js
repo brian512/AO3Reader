@@ -9,6 +9,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { AppError, toAppError } from './errors.js';
 import { isValidWorkId } from './url.js';
+import { exportWork } from './exporter.js';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const DEFAULT_PUBLIC_DIR = path.resolve(here, '..', 'public');
@@ -172,6 +173,32 @@ export function createServer({ service, publicDir = DEFAULT_PUBLIC_DIR } = {}) {
           fallback: Boolean(result.fallback),
           work: result.work,
         });
+        return;
+      }
+
+      const exportMatch = pathname.match(/^\/api\/works\/([^/]+)\/export$/);
+      if (exportMatch && req.method === 'GET') {
+        const workId = decodeURIComponent(exportMatch[1]);
+        if (!isValidWorkId(workId)) {
+          throw new AppError('INVALID_URL', `Invalid work id: "${workId}"`);
+        }
+        const work = await service.getWork(workId);
+        if (!work) {
+          throw new AppError('NOT_FOUND', `Work ${workId} is not in the local library.`, {
+            httpStatus: 404,
+          });
+        }
+        const format = (url.searchParams.get('format') || 'txt').toLowerCase();
+        const exported = exportWork(work, format);
+        const asciiName = `ao3-${workId}.${exported.extension}`;
+        res.writeHead(200, {
+          'Content-Type': exported.mime,
+          'Content-Length': Buffer.byteLength(exported.content, 'utf8'),
+          'Content-Disposition': `attachment; filename="${asciiName}"; filename*=UTF-8''${encodeURIComponent(exported.filename)}`,
+          'Cache-Control': 'no-store',
+          ...SECURITY_HEADERS,
+        });
+        res.end(exported.content);
         return;
       }
 

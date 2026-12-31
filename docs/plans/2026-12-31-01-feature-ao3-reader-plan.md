@@ -33,7 +33,7 @@ audience: ai-agent
 - [x] `src/service.js`：缓存命中不触碰限频器；锁内复查；auto 降级仅对 `OPENCLI_UNAVAILABLE/OPENCLI_FAILED` 且重新 `waitForSlot`；429/403/解析错误不降级。
 - [x] `src/cli.js` + `bin/ao3r.js`：命令、格式、错误输出、退出码、`serve`/`setup`。
 - [x] `src/server.js` + `public/{index.html,style.css,app.js,markdown.js,favicon.svg}`：WebUI 与 API。
-- [x] 测试：11 个测试文件共 43 项，全部通过（`node --test`，当前机器 Node v24.18.1 + Python 3.11 / Scrapling 0.5.4）。
+- [x] 测试：12 个测试文件共 48 项，全部通过（`node --test`，当前机器 Node v24.18.1 + Python 3.11 / Scrapling 0.5.4）。
 - [x] `npm run setup` 安装适配器到 `~/.opencli/clis/ao3/page.js`；`opencli validate ao3` → PASS（1 command，0 errors / 0 warnings）。
 - [x] 真实低频验证：`AO3R_DATA_DIR=/tmp/ao3r-live node bin/ao3r.js read 62407186 --via http --format json` 成功（元数据 9 章 / 9965 words / 19384 字符正文），重复读取命中缓存不发请求；`status` 显示限频等待。
 - [x] UI 验证：本地 serve + headless Chrome 截图核对书架/阅读器/表格/状态胶囊，随后清理临时目录与截图。
@@ -73,6 +73,13 @@ audience: ai-agent
 - 新增 `src/fetchers.js` `inspectEnvironment` 与 `src/environment.js` `ensureServeEnvironment`：`ao3r serve` 启动前检查；`scrapling_missing` 默认自动运行 `node scripts/setup-scrapling.js` 并复查；失败/`AO3R_AUTO_INSTALL=0` 时打印逐项修复建议后仍启动 WebUI。
 - 安装器改为跨平台 Node 脚本 `scripts/setup-scrapling.js`（删除 POSIX `setup-scrapling.sh`）：`venvPythonPath()` 区分 `.venv/bin/python` 与 `.venv\Scripts\python.exe`，Windows 依次尝试 `python` / `py -3` / `python3`；`config.scraplingPython` 默认 `null` 由 `resolveScraplingPython()` 动态解析（安装前后自动切换）；`src/environment.js` 使用 `process.execPath` 启动安装器。
 - CLI `ao3r setup` 输出增加浏览器状态；`ao3r serve` 日志输出环境检查摘要；测试增至 43 项全部通过。
+
+### 阶段四：完整 TXT 导出
+
+- 新增 `src/exporter.js`：`workToTxt`（元数据头 + 简介/作者注释 + 全章节，`markdownToPlainText` 去除 Markdown 语法）、`workToMarkdown`、`safeFilename`（非法字符 + Windows 保留名 + 80 字符截断）、`exportWork`、`writeExportFile`。
+- WebUI 增加「下载 .txt」按钮，走 `GET /api/works/:id/export?format=txt`（附件下载，`Content-Disposition` 含 UTF-8 文件名与 ASCII fallback）；同时支持 `?format=md`。
+- CLI 新增 `ao3r export <id> [--output/-o <path>] [--type txt|md] [--format json|text]`；只读本地缓存，不触发网络请求。
+- 实测缓存作品 85531666 导出 TXT 成功（21110 bytes / 7582 chars，文件名《在昨天的明天相爱.txt》，无 `##` Markdown 标记）；测试增至 48 项全部通过。
 
 ## 遗留
 

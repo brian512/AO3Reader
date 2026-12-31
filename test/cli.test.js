@@ -74,6 +74,40 @@ test('CLI serves cached works as JSON/Markdown without network', async (t) => {
   const statusOut = JSON.parse(statusIo.out());
   assert.equal(statusOut.worksCount, 1);
   assert.equal(statusOut.limiter.minIntervalMs, 6000);
+
+  const exportIo = makeIo(env);
+  const exportPath = path.join(dir, 'out', 'story.txt');
+  assert.equal(
+    await runCli(['export', '123456', '--output', exportPath, '--json'], exportIo),
+    0,
+  );
+  const exportOut = JSON.parse(exportIo.out());
+  assert.equal(exportOut.ok, true);
+  assert.equal(exportOut.workId, '123456');
+  assert.equal(exportOut.type, 'txt');
+  assert.equal(exportOut.path, path.resolve(exportPath));
+  assert.equal(exportOut.filename, 'Cached Story.txt');
+  const exportedTxt = await fs.readFile(exportPath, 'utf8');
+  assert.match(exportedTxt, /^《Cached Story》\n作者：someone/);
+  assert.match(exportedTxt, /Chapter 1\n\nHello from cache\./);
+  assert.doesNotMatch(exportedTxt, /##/);
+
+  const exportMdIo = makeIo(env);
+  const exportMdPath = path.join(dir, 'out', 'story.md');
+  assert.equal(
+    await runCli(['export', '123456', '-o', exportMdPath, '--type', 'md', '--json'], exportMdIo),
+    0,
+  );
+  assert.equal(JSON.parse(exportMdIo.out()).type, 'md');
+  assert.match(await fs.readFile(exportMdPath, 'utf8'), /^# Cached Story\n\n## Chapter 1/);
+
+  const badTypeIo = makeIo(env);
+  assert.equal(await runCli(['export', '123456', '--type', 'pdf', '--json'], badTypeIo), 2);
+  assert.equal(JSON.parse(badTypeIo.err()).error.code, 'INVALID_ARGUMENT');
+
+  const missingExportIo = makeIo(env);
+  assert.equal(await runCli(['export', '999999', '--json'], missingExportIo), 5);
+  assert.equal(JSON.parse(missingExportIo.err()).error.code, 'NOT_FOUND');
 });
 
 test('CLI returns typed JSON errors and stable exit codes', async (t) => {

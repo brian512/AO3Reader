@@ -49,6 +49,9 @@ AO3 上的一个作品页，URL 形如 `https://archiveofourown.org/works/<id>`�
 ### 保存库 / 本地书架（Library）
 缓存目录中所有 `works/<id>/meta.json` 的集合。CLI `ao3r list`、WebUI 左侧「本地书架」展示；按 `fetchedAt` 倒序排列。
 
+### 导出 TXT（TXT Export）
+由 `src/exporter.js` 从缓存作品生成的一个完整纯文本文件：元数据头（《标题》/作者/原作/分级/预警/分类/配对/角色/标签/语言/字数/章节/日期/原文链接）+【简介】+【作者注释】+ 全部分章正文（`content.md` 经 `markdownToPlainText` 去除 `##` 标题标记、`**`/`*`/`~~` 强调、Markdown 链接/图片/表格围栏与分隔行）。文件名由 `safeFilename` 生成（清洗非法字符、Windows 保留名并截断 80 字符）。导出只读本地缓存，不触发网络请求；WebUI 通过 `GET /api/works/:id/export?format=txt` 下载，CLI 通过 `ao3r export`。
+
 ## 抓取与限频
 
 ### 抓取通道（Fetch Channel）

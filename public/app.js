@@ -267,6 +267,7 @@ function renderReader() {
 
   const link = $('ao3-link');
   link.href = work.url || `https://archiveofourown.org/works/${work.workId}`;
+  $('download-txt-btn').href = `/api/works/${encodeURIComponent(work.workId)}/export?format=txt`;
 
   const footer = $('work-footer');
   footer.replaceChildren();
