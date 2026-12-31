@@ -1,0 +1,217 @@
+---
+date: 2026-12-31
+canonical: true
+audience: ai-agent
+---
+# 架构与数据流（agent 速览）
+
+**代码真源：** `src/service.js`（编排）、`src/rate-limit.js`（限频/锁）、`src/fetchers.js`（通道与错误分类）、`src/parser.js`（AO3 解析）、`src/cache.js`（存储）、`src/server.js` + `public/`（WebUI/API）、`src/cli.js`（CLI）、`src/url.js` / `src/config.js` / `src/errors.js`（领域/配置/错误）、`adapters/ao3/page.js`（OpenCLI 适配器）。文档是导航图，如果与代码不一致以代码为准并更新本文。
+
+## 一、端到端脑图
+
+```mermaid
+flowchart TD
+  UI[WebUI public/app.js] -->|POST /api/works| API[src/server.js]
+  UI -->|GET /api/works, /api/works/:id| API
+  CLI[ao3r CLI src/cli.js] --> SVC[src/service.js]
+  API --> SVC
+  SVC -->|1. 非 refresh 查缓存| CACHE[(dataDir/works/workId/)]
+  CACHE -->|命中| HIT[返回 fromCache=true, fetchedVia=cache]
+  SVC -->|未命中 / refresh| LOCK[RateLimiter.withLock 文件锁]
+  LOCK --> RECHECK{锁内复查缓存}
+  RECHECK -->|已存在且非 refresh| HIT
+  RECHECK -->|仍需抓取| SLOT[RateLimiter.waitForSlot<br/>写 lastAttemptAtMs 占位]
+  SLOT --> OPENCLI[OpencliFetcher<br/>opencli ao3 page url -f json]
+  OPENCLI -->|成功| PARSE
+  OPENCLI -->|OPENCLI_UNAVAILABLE/OPENCLI_FAILED<br/>且 mode=auto| SLOT
+  SLOT --> HTTP[HttpFetcher<br/>fetch + 诚实 User-Agent]
+  HTTP --> PARSE[parseWorkHtml<br/>检测错误页 + 元数据 + 章节 Markdown]
+  PARSE -->|成功| SAVE[cache.save 原子写 content.md/meta.json]
+  SAVE --> DONE[返回 work + fetchedVia + fallback]
+  PARSE -->|429/403/页面级限流| COOLDOWN[recordOutcome 写冷却期]
+  COOLDOWN --> ERR[抛 typed AppError]
+  HTTP -->|429/403/网络/5xx| COOLDOWN
+```
+
+## 二、核心状态机
+
+### 限频状态机（`src/rate-limit.js` + `src/service.js`）
+
+```mermaid
+stateDiagram-v2
+  [*] --> Locked: withLock 获得 fetch.lock
+  Locked --> RejectCooldown: state.cooldownUntilMs > now
+  RejectCooldown --> [*]: RATE_LIMITED(3) / PLATFORM_BLOCKED(4)
+  Locked --> WaitInterval: 冷却已过
+  WaitInterval --> RecordAttempt: sleep 到 lastAttemptAtMs + minIntervalMs
+  RecordAttempt --> Fetching: state.lastAttemptAtMs = now, outcome=in_flight
+  Fetching --> SaveCache: 成功解析
+  Fetching --> RecordCooldown: RATE_LIMITED / PLATFORM_BLOCKED
+  Fetching --> FallbackOrError: OPENCLI_UNAVAILABLE/FAILED 且 auto
+  FallbackOrError --> WaitInterval: 重新排队（再等一个完整槽位）
+  FallbackOrError --> [*]: 其他错误直接抛出
+  SaveCache --> [*]: outcome=ok
+  RecordCooldown --> [*]: cooldownUntilMs=max(旧值, now+max(cooldownMs,Retry-After))
+```
+
+关键不变量：
+1. 任何真实网络尝试开始前，都在持有 `fetch.lock` 时把 `lastAttemptAtMs` 写入 `state.json`。
+2. 连续两次尝试开始时间差 ≥ `minIntervalMs`（默认 6000，硬下限 6000）。
+3. 缓存命中不获取锁、不等待、不写 `state.json`。
+4. 429/403 只进入冷却，不自动重试；后续请求在 `waitForSlot` 快速失败。
+5. `--via auto` 下 opencli 失败降级到 HTTP 时必须重新调用 `waitForSlot`，不会连发两次。
+6. 锁内会二次检查缓存：两个并发请求同一未缓存作品时只抓一次。
+
+### 抓取错误分类（`src/fetchers.js` → `src/service.js`）
+
+| 来源 | 条件 | AppError code | 退出码 | 是否 auto 降级 |
+|------|------|---------------|--------|----------------|
+| HTTP | status 429 / 页面级 robot 文本 | `RATE_LIMITED` | 3 | 否（进冷却） |
+| HTTP | status 403 / Cloudflare challenge | `PLATFORM_BLOCKED` | 4 | 否（进冷却） |
+| HTTP | status 404 | `NOT_FOUND` | 5 | 否 |
+| HTTP | 其他非 2xx / 超时 / 网络异常 | `UPSTREAM_ERROR` / `FETCH_FAILED` | 1 | 否 |
+| opencli 调用 | ENOENT / bridge not connected / extension / daemon 等 | `OPENCLI_UNAVAILABLE` | 7 | 是（等一个槽位后 HTTP） |
+| opencli 调用 | 超时 / 其他子进程失败 | `OPENCLI_FAILED` | 1 | 是 |
+| opencli 调用/返回 | 消息或 HTML 显示 429/robot | `RATE_LIMITED` | 3 | 否 |
+| opencli 调用/返回 | 消息或 HTML 显示 403/challenge | `PLATFORM_BLOCKED` | 4 | 否 |
+| 解析 | restricted / 登录墙 | `LOGIN_REQUIRED` | 6 | 否 |
+| 解析 | 404 / Page Not Found / 删除 | `NOT_FOUND` | 5 | 否 |
+| 解析 | 无 `#workskin` / 无章节正文 / 成人确认页 | `PARSE_ERROR` / `UPSTREAM_ERROR` | 1 | 否 |
+
+`--via opencli` 时不做任何降级；`--via http` 只走 HTTP；`auto` 仅当 opencli 适配器文件存在时先走 opencli（`available()` 检查适配器文件是否存在）。
+
+## 三、模块与文件
+
+| 文件 | 关键导出 / 职责 |
+|------|----------------|
+| `src/url.js` | `parseWorkRef(input)`：数字 id、`/works/<id>`、`/works/<id>/chapters/<cid>` 或 `https://archiveofourown.org/...`；白名单域名；拒绝 `/works/search`、`/tags/...`、`/downloads/` 等；输出 `{workId, sourceUrl, canonicalUrl}` |
+| `src/config.js` | `loadConfig(env)`：默认值、`AO3R_MIN_INTERVAL_MS >= 6000` 校验、`userAgent` 构造（含 `AO3R_CONTACT`）、路径、端口、适配器路径 |
+| `src/errors.js` | `AppError(code, message, {retryAtMs, retryAfterMs, details})`、`toAppError`、退出码/HTTP 状态映射、`toResponseJSON()` |
+| `src/parser.js` | `parseHtml`、`parseWorkHtml(html,{workId})`、`htmlToMarkdown`、`textOf`、`findAll/findFirst`；错误页检测 |
+| `src/cache.js` | `createCache(dataDir)` → `get/save/list/has/dirFor`；临时文件 + rename 原子写 |
+| `src/rate-limit.js` | `RateLimiter`：`withLock`, `waitForSlot`, `recordOutcome`, `status` |
+| `src/fetchers.js` | `createHttpFetcher(config,{fetchImpl})`、`createOpencliFetcher(config,{execImpl,existsSyncImpl})`、`detectHtmlBlock`、`parseRetryAfter`、`parseOpencliRows` |
+| `src/service.js` | `createService({config,cache,limiter,fetchers,clock})` → `ensureWork/getWork/listWorks/readContent/status` |
+| `src/runtime.js` | `createRuntime(env, overrides)` 装配 config/cache/limiter/fetchers/service |
+| `src/server.js` | `createServer({service,publicDir})`、`startServer({service,config,port,host})` |
+| `src/cli.js` | `runCli(argv, io)`：命令解析、`--format`、`--via`、`--refresh`、`--no-content`；错误输出 |
+| `src/adapter-install.js` | `installAdapter({targetPath})` 复制 `adapters/ao3/page.js` 并幂等判断 |
+| `adapters/ao3/page.js` | OpenCLI 私有适配器：`site:'ao3', name:'page', strategy: COOKIE, browser:true`；参数 `url`；columns `url,title,html` |
+| `public/*` | `index.html` 结构；`style.css`（浅/深色变量、响应式）；`app.js`（书架/阅读器/状态轮询）；`markdown.js`（纯函数安全渲染，可单测） |
+
+## 四、存储布局与数据 schema
+
+```text
+<dataDir>/                          # 默认 ~/.ao3reader（AO3R_DATA_DIR 可覆盖）
+├── state.json                      # 限频/冷却状态（RateLimiter）
+├── fetch.lock                      # 跨进程抓取锁（抓取结束即删）
+└── works/
+    └── <workId>/
+        ├── meta.json               # 元数据 + 抓取溯源（schemaVersion: 1）
+        └── content.md              # 章节 Markdown（UTF-8）
+```
+
+`meta.json` 字段（由 `parseWorkHtml().meta` + `service.js` 补充）：
+
+| 字段 | 类型 | 说明 |
+|------|------|------|
+| `schemaVersion` | number | 当前 1 |
+| `workId` / `url` / `canonicalUrl` | string | 作品 id、来源链接、抓取 URL |
+| `title` / `authors` | string / string[] | 标题、作者（`a[rel=author]` 文本，多个去重） |
+| `fandoms` `warnings` `categories` `relationships` `characters` `tags` | string[] | AO3 标签；`tags` 对应 Additional Tags（`dd.freeform`） |
+| `rating` | string | `dd.rating` 首个 tag |
+| `language` | string | `dd.language` 文本 |
+| `words` | number\|null | `dl.stats dd.words` 去逗号解析 |
+| `chaptersText` | string | 如 `"9/?"`、`"2/3"`、`"1"` |
+| `chapterCount` | number | 实际抓取到的章节节点数 |
+| `publishedChapters` / `totalChapters` | number\|null | 从 `chaptersText` 拆 `x/y`；`?` → null |
+| `published` / `updated` | string | `dd.published` / `dd.status`（Updated） |
+| `summary` / `notes` / `endNotes` | string | 摘要、作品 start notes、`#work_endnotes` 文本（去 heading） |
+| `stats` | object | `{comments,kudos,bookmarks,hits}`（number\|null） |
+| `chapterList` | array | `[{index,title,chars}]`，`chars` 为章节 Markdown 长度 |
+| `fetchedAt` | ISO string | 抓取时间（service 注入的 clock） |
+| `fetchedVia` | `"opencli"` \| `"http"` | 实际成功的通道 |
+| `fallback` | boolean | 是否由 opencli 降级到 http |
+| `fetchedUrl` | string | 通道返回的最终 URL（可能含重定向） |
+| `contentFile` | string | 固定 `"content.md"` |
+| `contentChars` | number | `content` 字符串长度（UTF-16 code unit） |
+
+`state.json` 字段：`schemaVersion`、`lastAttemptAtMs`、`lastVia`、`lastOutcome`（`in_flight` / `ok` / `error` / `rate_limited` / `blocked` / `channel_unavailable`）、`lastErrorCode`、`cooldownUntilMs`、`cooldownCode`、`updatedAtMs`。`status()` 对外转换为 ISO 时间与 `retryAfterMs`。
+
+## 五、解析规则与选择器（`src/parser.js`）
+
+- 轻量 DOM：`parseHtml` 容错解析（注释/doctype/CDATA 跳过，`script/style` 原文跳过，布尔属性、`<br>`/`<img>` 等 void 标签、自闭合标签处理；闭合标签不匹配时向上找同名标签出栈）。
+- 失败页识别（仅在缺少 `#workskin` 或缺少章节正文时）：
+  - robot/429 文案 → `RATE_LIMITED`；`Only available to registered users` / `restricted` / `log in to read` → `LOGIN_REQUIRED`；`could have adult content` + `proceed/continue` → `UPSTREAM_ERROR`；`Page Not Found` / `couldn't find` / `deleted` → `NOT_FOUND`；其余 → `PARSE_ERROR`。
+- 元数据：
+  - `metaDl = #workskin 内 dl.work.meta 或 整页 dl.work.meta`（**注意必须在 workskin 外也找**）。
+  - 遍历 `dl` 直接子 `dt`/`dd`，用 `dt` 的 class token（`rating/warning/fandom/relationship/character/freeform/category/language/stats`）配对。
+  - tag 列表优先取 `dd` 内带 `.tag` 的节点文本，否则按逗号切 `textOf(dd)`。
+  - stats 取 `dd.stats` 内嵌 `dl.stats` 的 `dt`/`dd`（`published/status/words/chapters/comments/kudos/bookmarks/hits`）。
+- 标题/作者/摘要/注释：
+  - 标题：`workskin` 内 `h2.title` 或任意 `.title`，回退文档 `<title>`（用 `rawTextOf` 去掉 `[Archive of Our Own]`）。
+  - 作者：`preface` 内 `.byline` 下 `a[rel~=author]`，回退整页 `a[rel~=author]`；无链接时按逗号切 byline 文本。
+  - 摘要：`.preface .summary`（`textOf(..., {skipHeadings:true})`）；start notes：`.preface .notes`；endnotes：`#work_endnotes`。
+- 章节：
+  - `chaptersRoot = #chapters || workskin`；章节节点 = `hasClass(chapter)` 且 `id` 匹配 `/^chapter-\d+$/`（不能只按 class，内部 `.chapter.preface` 也带 `chapter`）。
+  - 章节标题：章节内第一个 `.title`，为空/`Chapter Text` 时回退 `Chapter N`。
+  - 正文容器：章节内第一个同时带 `userstuff` 与 `module` class 的节点；`h3.landmark.heading`、`.landmark`、`script/style` 等在转换时跳过。
+  - 无 `id=chapter-*` 时回退：`chaptersRoot` 内第一个 `userstuff.module` 作为单章，标题 `Chapter 1`。
+  - 章节 Markdown 拼接：`## <title>\n\n<body>`；若有 `#work_endnotes` 追加 `## End Notes\n\n<markdown>`；`normalizeMarkdown` 收敛空行到最多 2 个。
+- `htmlToMarkdown` 支持：`p/br/hr`、`h1-h6`、`blockquote`、`ul/ol/li`、`pre/code`、`em/i`、`strong/b`、`s/strike/del`、`a`（相对路径补全为 `https://archiveofourown.org/...`）、`img`（仅 alt → `[image: alt]`）、`table`（th 首行生成表头分隔）、`dl/dt/dd`；`h3.heading`（Summary:/Notes: 等）与 `.landmark` 跳过。
+- 纯函数无 I/O，可用合成 HTML fixture 离线测试（`test/fixtures/work.html`）。
+
+## 六、CLI 与退出码（`src/cli.js`）
+
+| 命令 | 作用 | 关键参数 / 输出 |
+|------|------|----------------|
+| `ao3r read <url\|id>` | 确保作品已缓存并返回（缓存优先） | `--refresh`、`--via auto\|opencli\|http`、`--format json\|md\|text`、`--no-content`；TTY 默认 `md`（stdout 仅正文，stderr 一行状态），非 TTY 默认 `json` |
+| `ao3r list` | 列出本地书架（无正文） | 非 TTY 默认 `json` |
+| `ao3r show <id\|url>` | 只读元数据（不含正文） | 非 TTY 默认 `json` |
+| `ao3r cat <id\|url>` | 输出 `content.md` | 默认 `md`；`--json` 输出 `{ok,workId,content}` |
+| `ao3r status` | 数据目录、作品数、限频状态、通道可用性 | 不含 `AO3R_CONTACT` 值等敏感信息 |
+| `ao3r serve` | 启动 WebUI | `--port`、`--host` |
+| `ao3r setup` | 安装私有 OpenCLI 适配器（幂等） | 输出安装路径与 `changed` |
+
+- 全局：`--data-dir <dir>`、`-f/--format`、`--json`、`-h/--help`、`--version`。
+- 成功 JSON 形状：`{ok:true, ...}`；错误写到 **stderr**：`{"ok":false,"error":{"code","message","retryAt?","retryAfterSeconds?","details?"}}`，退出码：
+  - `0` 成功；`1` upstream/internal（`UPSTREAM_ERROR/FETCH_FAILED/PARSE_ERROR/OPENCLI_FAILED/INTERNAL/CACHE_CORRUPT`）；`2` 参数/配置（`INVALID_URL/INVALID_ARGUMENT/CONFIG_ERROR`）；`3` `RATE_LIMITED` / `LOCK_TIMEOUT`；`4` `PLATFORM_BLOCKED`；`5` `NOT_FOUND`；`6` `LOGIN_REQUIRED/RESTRICTED`；`7` `OPENCLI_UNAVAILABLE`。
+
+## 七、Web API 与 WebUI（`src/server.js` + `public/`）
+
+| 方法 | 路径 | 请求 | 响应 |
+|------|------|------|------|
+| GET | `/`、`/app.js`、`/style.css`、`/markdown.js`、`/favicon.svg` | — | 静态资源（`public/`，拒绝路径穿越） |
+| GET | `/api/status` | — | `{ok:true, app, dataDir, fetchMode, worksCount, limiter:{...}, channels:{opencli,http}}` |
+| GET | `/api/works` | — | `{ok:true, count, works:[meta...]}`（不含 content） |
+| GET | `/api/works/:id` | — | `{ok:true, work:{...meta, content}}`；无缓存 404 `NOT_FOUND`；非法 id 400 `INVALID_URL` |
+| POST | `/api/works` | JSON `{url, refresh?, via?}`，`Content-Type: application/json` | `{ok:true, fromCache, fetchedVia, fallback, work}`；错误映射见上表并在 `Retry-After` 出头 |
+
+WebUI 防护：默认只绑定 `127.0.0.1`；POST 要求 JSON Content-Type（否则 415）且若带 `Origin` 必须等于 `http://<Host>`（否则 403）；响应带 CSP（`default-src 'self'; script-src 'self'; style-src 'self'` 等）、`X-Content-Type-Options: nosniff`、`X-Frame-Options: DENY`、`Referrer-Policy: no-referrer`；API `Cache-Control: no-store`。前端 `public/markdown.js` 先 `escapeHtml` 再做有限 Markdown 替换，链接仅允许 `http(s)://`，正文 HTML 不会带入页面。
+
+## 八、配置表（`src/config.js`）
+
+见 `README.md` 配置项表；实现要点：`AO3R_MIN_INTERVAL_MS` 最小 6000（低于直接 `CONFIG_ERROR`），`AO3R_FETCH_MODE` 仅 `auto|opencli|http`，`AO3R_PORT` 0–65535，`AO3R_HTTP_TIMEOUT_MS` 1000–120000，`AO3R_OPENCLI_TIMEOUT_MS` 5000–600000，`AO3R_OPENCLI_CONNECT_TIMEOUT_SEC` 1–45。`loadConfig` 抛 `AppError('CONFIG_ERROR')`。
+
+## 九、测试地图
+
+| 测试文件 | 覆盖 |
+|----------|------|
+| `test/url.test.js` | 合法 id/URL/章节 URL；拒绝搜索/标签/下载/其他域名 |
+| `test/parser.test.js` | DOM 解析、实体、元数据、章节 Markdown、单章回退、restricted/not found/adult/robot 识别 |
+| `test/rate-limit.test.js` | 6s 间隔持久化、冷却 `Retry-After`、`PLATFORM_BLOCKED`、并发锁串行、陈旧锁清理 |
+| `test/fetchers.test.js` | HTML 阻断页检测、HTTP 状态映射、opencli 输出解析与错误分类 |
+| `test/service.test.js` | 缓存命中不请求、refresh 等待、auto 降级重新排队、限频冷却不降级、解析级错误不重试 |
+| `test/cache.test.js` | 原子保存/读取/列表、损坏缓存报告与列表跳过 |
+| `test/server.test.js` | 静态资源、CSP、API CRUD、缓存、CSRF/Content-Type 校验、404/400 |
+| `test/cli.test.js` | 缓存读取 JSON/Markdown、typed error 退出码、冷却快速失败、setup 幂等 |
+| `test/markdown.test.js` | XSS 转义、javascript 链接拦截、块级/行内渲染与表格 |
+| `test/config.test.js` | 默认值、env 解析、非法配置拒绝 |
+
+## 延伸阅读
+
+- [`CONCEPTS.md`](../CONCEPTS.md) — 域词汇与已消解歧义
+- [`ROADMAP.md`](../ROADMAP.md) — 唯一进度真源与待办 P2-xx
+- [`docs/solutions/integration-issues/opencli-browser-bridge-fallback.md`](../solutions/integration-issues/opencli-browser-bridge-fallback.md) — 降级设计与踩坑
+- [`docs/brainstorms/2026-12-31-ao3-reader-requirements.md`](../brainstorms/2026-12-31-ao3-reader-requirements.md) — 需求与范围 origin
+- [`docs/plans/2026-12-31-01-feature-ao3-reader-plan.md`](../plans/2026-12-31-01-feature-ao3-reader-plan.md) — 实施计划与验证记录

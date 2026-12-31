@@ -1,0 +1,19 @@
+{
+  "name": "ao3reader",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Personal low-frequency AO3 work reader with local content cache, CLI and WebUI.",
+  "type": "module",
+  "bin": {
+    "ao3r": "./bin/ao3r.js"
+  },
+  "scripts": {
+    "start": "node bin/ao3r.js serve",
+    "test": "node --test",
+    "setup": "node scripts/install-adapter.js",
+    "validate:adapter": "opencli validate ao3"
+  },
+  "engines": {
+    "node": ">=22"
+  }
+}

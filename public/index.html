@@ -1,0 +1,94 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="color-scheme" content="light dark" />
+    <title>AO3 Reader · 个人低频阅读存档</title>
+    <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
+    <link rel="stylesheet" href="/style.css" />
+  </head>
+  <body>
+    <header class="topbar">
+      <div class="brand">
+        <span class="brand-mark" aria-hidden="true">A</span>
+        <div class="brand-text">
+          <h1>AO3 Reader</h1>
+          <p>个人低频阅读存档 · 缓存优先 · 每次真实抓取间隔 ≥ 6 秒</p>
+        </div>
+      </div>
+      <span id="rate-pill" class="rate-pill is-neutral">读取限频状态…</span>
+    </header>
+
+    <main class="shell">
+      <section class="fetch-panel" aria-label="保存作品">
+        <form id="fetch-form" class="fetch-form" autocomplete="off">
+          <label class="sr-only" for="work-url">AO3 作品链接或作品 ID</label>
+          <input
+            id="work-url"
+            name="url"
+            type="text"
+            inputmode="url"
+            spellcheck="false"
+            placeholder="粘贴 AO3 作品链接或作品 ID，例如 62407186"
+            required
+          />
+          <button id="fetch-btn" type="submit">保存到书架</button>
+        </form>
+        <p class="fetch-hint">
+          仅支持 <code>archiveofourown.org/works/&lt;id&gt;</code> 单篇公开作品；不做搜索、列表翻页、批量或登录。
+          已保存的作品直接命中本地缓存，不产生请求。
+        </p>
+        <div id="fetch-error" class="alert" role="alert" hidden></div>
+      </section>
+
+      <div class="workspace">
+        <aside class="library" aria-label="本地书架">
+          <div class="library-head">
+            <h2>本地书架</h2>
+            <span id="library-count" class="count">0</span>
+          </div>
+          <ul id="library-list" class="library-list"></ul>
+          <div id="library-empty" class="empty-side">
+            还没有保存的作品。粘贴一个 AO3 作品链接开始。
+          </div>
+        </aside>
+
+        <section id="reader" class="reader" aria-live="polite">
+          <div id="reader-loading" class="reader-loading" hidden>正在打开…</div>
+          <div id="reader-empty" class="reader-empty">
+            <span class="empty-mark" aria-hidden="true">A</span>
+            <h2>把想重读的故事留在这里</h2>
+            <p>正文与元数据只保存在这台电脑上。粘贴 AO3 链接抓取一次，之后打开即刻阅读。</p>
+          </div>
+          <article id="reader-article" hidden>
+            <header class="work-header">
+              <div class="work-origin">
+                <span id="work-id"></span>
+                <span class="dot">·</span>
+                <span id="work-saved"></span>
+              </div>
+              <h1 id="work-title"></h1>
+              <p id="work-authors" class="byline"></p>
+              <div id="work-chips" class="chips"></div>
+              <div class="work-actions">
+                <button id="copy-btn" type="button" class="ghost-btn">复制 Markdown</button>
+                <button id="download-btn" type="button" class="ghost-btn">下载 .md</button>
+                <a id="ao3-link" class="ghost-btn" href="#" target="_blank" rel="noopener noreferrer">在 AO3 打开</a>
+                <button id="refresh-btn" type="button" class="ghost-btn">重新抓取</button>
+              </div>
+            </header>
+            <div id="work-summary" class="summary" hidden></div>
+            <div id="work-notes" class="notes-box" hidden></div>
+            <div id="work-tags" class="tag-cloud"></div>
+            <div id="work-content" class="prose"></div>
+            <footer id="work-footer" class="work-footer"></footer>
+          </article>
+        </section>
+      </div>
+    </main>
+
+    <div id="toast" class="toast" role="status" hidden></div>
+    <script type="module" src="/app.js"></script>
+  </body>
+</html>
