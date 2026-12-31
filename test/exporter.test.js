@@ -10,6 +10,9 @@ import {
   workToMarkdown,
   workToTxt,
   writeExportFile,
+  seriesToTxt,
+  seriesToMarkdown,
+  exportSeries,
 } from '../src/exporter.js';
 
 const work = {
@@ -128,4 +131,34 @@ test('writeExportFile creates parent directories and writes UTF-8 content', asyn
   } finally {
     await fs.rm(dir, { recursive: true, force: true });
   }
+});
+
+test('seriesToTxt / exportSeries merge works in order with series header', () => {
+  const first = { ...work, workId: '111', title: 'First Story', content: '## Chapter 1\n\nFirst body.\n' };
+  const second = { ...work, workId: '222', title: 'Second Story', content: '## Chapter 1\n\nSecond body.\n' };
+  const series = {
+    seriesId: '9001',
+    title: 'Test Series',
+    creators: ['creator'],
+    summary: 'Series summary.',
+    notes: 'Series notes.',
+    begun: '2024-01-01',
+    updated: '2024-06-01',
+    url: 'https://archiveofourown.org/series/9001',
+  };
+  const txt = seriesToTxt(series, [first, second]);
+  assert.match(txt, /^《Test Series》\n作者：creator\n作品数：2/);
+  assert.match(txt, /【系列简介】\nSeries summary\./);
+  assert.match(txt, /【系列注释】\nSeries notes\./);
+  assert.match(txt, /【第 1 \/ 2 篇】[\s\S]*《First Story》[\s\S]*First body\./);
+  assert.match(txt, /【第 2 \/ 2 篇】[\s\S]*《Second Story》[\s\S]*Second body\./);
+  assert.ok(txt.indexOf('First Story') < txt.indexOf('Second Story'));
+  const md = seriesToMarkdown(series, [first, second]);
+  assert.match(md, /^# 系列：Test Series/);
+  assert.ok(md.indexOf('# First Story') < md.indexOf('# Second Story'));
+  const exported = exportSeries(series, [first, second], 'txt');
+  assert.equal(exported.format, 'txt');
+  assert.equal(exported.filename, 'Test Series.txt');
+  assert.equal(exported.content, txt);
+  assert.throws(() => exportSeries(series, [first], 'pdf'), (error) => error.code === 'INVALID_ARGUMENT');
 });

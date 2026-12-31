@@ -5,11 +5,16 @@
 import path from 'node:path';
 import { APP_NAME, APP_VERSION, FETCH_MODES, resolveScraplingPython } from './config.js';
 import { AppError, toAppError } from './errors.js';
-import { parseWorkRef, isValidWorkId } from './url.js';
+import { parseWorkRef, parseAo3Target, isValidWorkId } from './url.js';
 import { createRuntime } from './runtime.js';
 import { checkScrapling } from './fetchers.js';
 import { ensureServeEnvironment } from './environment.js';
-import { exportWork, writeExportFile } from './exporter.js';
+import {
+  exportWork,
+  exportSeries,
+  writeExportFile,
+  seriesToMarkdown,
+} from './exporter.js';
 import { startServer } from './server.js';
 
 const KNOWN_FLAGS = {
@@ -46,11 +51,11 @@ export function helpText() {
 Usage: ao3r <command> [options]
 
 Commands:
-  read <url|id>      Fetch (or load from cache) a single AO3 work and save it locally
-  list               List saved works
+  read <url|id>      Fetch (or load from cache) a single AO3 work or a series (syncs works in order)
+  list               List saved works and series
   show <id>          Show metadata of a saved work
   cat <id>           Print saved chapter text as Markdown
-  export <id>        Export a cached work as a complete TXT file (or MD)
+  export <id>        Export a cached work/series as a complete TXT file (or MD)
   status             Show cache, channel and rate-limit status
   serve              Start the local WebUI (default http://127.0.0.1:4173)
   setup              Check the Scrapling runtime (run "npm run setup" to install)
@@ -215,6 +220,28 @@ async function printError(io, error, format) {
   return appError.exitCode;
 }
 
+function humanSeriesText(series, works = []) {
+  const lines = [];
+  lines.push(`系列：${series.title || 'Untitled Series'}`);
+  lines.push(`作者: ${formatAuthors(series.creators)}`);
+  const info = [];
+  if (series.begun) info.push(`开始: ${series.begun}`);
+  if (series.updated) info.push(`更新: ${series.updated}`);
+  if (series.workIds?.length) info.push(`作品数: ${series.workIds.length}`);
+  if (info.length) lines.push(info.join(' · '));
+  lines.push(`AO3: ${series.url}`);
+  lines.push(
+    `缓存: ${formatDate(series.fetchedAt)} 通过 ${series.fetchedVia || '?'}${series.fallback ? ' (fallback)' : ''}`,
+  );
+  for (let i = 0; i < works.length; i += 1) {
+    const work = works[i];
+    lines.push(
+      `  ${i + 1}. [${work.workId}] ${work.title} — ${formatAuthors(work.authors)}  [${work.words ?? '?'} words · ${work.chaptersText || work.chapterCount}]`,
+    );
+  }
+  return `${lines.join('\n')}\n`;
+}
+
 async function runRead(positional, flags, io) {
   const format = resolveFormat(flags, { ttyDefault: io.stdout.isTTY ? 'md' : 'json' });
   if (flags.help) {
@@ -226,15 +253,33 @@ async function runRead(positional, flags, io) {
     throw new AppError('INVALID_ARGUMENT', `--via must be one of ${FETCH_MODES.join(', ')}`);
   }
   const runtime = getRuntime(flags, io);
-  const result = await runtime.service.ensureWork(target, {
+  const result = await runtime.service.ensureTarget(target, {
     refresh: Boolean(flags.refresh),
     via: flags.via || null,
   });
-  const { work, fromCache, fetchedVia, fallback } = result;
+  const { fromCache, fetchedVia, fallback } = result;
 
   if (format === 'json') {
+    if (result.type === 'series') {
+      const payload = {
+        ok: true,
+        type: 'series',
+        fromCache,
+        fetchedVia,
+        fallback: Boolean(fallback),
+        series: { ...result.series },
+        works: result.works.map((work) => ({ ...work })),
+      };
+      if (flags['no-content']) {
+        for (const work of payload.works) delete work.content;
+      }
+      writeOut(io, `${JSON.stringify(payload, null, 2)}\n`);
+      return 0;
+    }
+    const work = result.work;
     const payload = {
       ok: true,
+      type: 'work',
       fromCache,
       fetchedVia,
       fallback: Boolean(fallback),
@@ -245,6 +290,15 @@ async function runRead(positional, flags, io) {
     return 0;
   }
   if (format === 'md') {
+    if (result.type === 'series') {
+      if (io.stdout.isTTY) {
+        const note = fromCache ? '缓存命中' : `已抓取并保存（${fetchedVia}${fallback ? ' 降级' : ''}）`;
+        writeErr(io, `[${APP_NAME}] ${note} · series #${result.series.seriesId} · ${result.series.title}\n`);
+      }
+      writeOut(io, seriesToMarkdown(result.series, result.works));
+      return 0;
+    }
+    const work = result.work;
     if (io.stdout.isTTY) {
       const note = fromCache ? '缓存命中' : `已抓取并保存（${fetchedVia}${fallback ? ' 降级' : ''}）`;
       writeErr(io, `[${APP_NAME}] ${note} · work #${work.workId} · ${work.title}\n`);
@@ -252,6 +306,12 @@ async function runRead(positional, flags, io) {
     writeOut(io, work.content.endsWith('\n') ? work.content : `${work.content}\n`);
     return 0;
   }
+  if (result.type === 'series') {
+    writeOut(io, humanSeriesText(result.series, result.works));
+    writeOut(io, `导出: ao3r export ${result.series.url} -o <file.txt>\n`);
+    return 0;
+  }
+  const work = result.work;
   writeOut(io, humanWorkText(work));
   writeOut(io, `正文: ${work.contentChars ?? work.content.length} 字符 · ${path.join(runtime.config.dataDir, 'works', work.workId, 'content.md')}\n`);
   return 0;
@@ -266,15 +326,37 @@ async function runList(positional, flags, io) {
   requireNoPositional(positional, 'list');
   const runtime = getRuntime(flags, io);
   const works = await runtime.service.listWorks();
+  const series = await runtime.service.listSeries();
   if (format === 'json' || format === 'md') {
-    writeOut(io, `${JSON.stringify({ ok: true, count: works.length, works }, null, 2)}\n`);
+    writeOut(
+      io,
+      `${JSON.stringify({ ok: true, count: works.length, seriesCount: series.length, works, series }, null, 2)}\n`,
+    );
     return 0;
   }
-  if (!works.length) {
-    writeOut(io, '本地书架为空。先运行: ao3r read <AO3 work URL or id>\n');
+  if (!works.length && !series.length) {
+    writeOut(io, '本地书架为空。先运行: ao3r read <AO3 work/series URL or id>\n');
     return 0;
+  }
+  const workMap = new Map(works.map((work) => [work.workId, work]));
+  const groupedIds = new Set();
+  for (const item of series) {
+    writeOut(
+      io,
+      `系列 ${item.seriesId}  ${item.title} — ${formatAuthors(item.creators)}  [${item.workIds.length} works · ${item.stats?.words ?? '?'} words]  ${formatDate(item.fetchedAt)}\n`,
+    );
+    const ids = item.workIds || [];
+    ids.forEach((workId, index) => {
+      groupedIds.add(workId);
+      const work = workMap.get(workId);
+      writeOut(
+        io,
+        `  ${String(index + 1).padStart(2, ' ')}. ${workId}  ${work?.title || '(missing)'} — ${formatAuthors(work?.authors)}  [${work?.words ?? '?'} words · ${work?.chaptersText || '?'}]\n`,
+      );
+    });
   }
   for (const work of works) {
+    if (groupedIds.has(work.workId)) continue;
     writeOut(
       io,
       `${work.workId}  ${work.title} — ${formatAuthors(work.authors)}  [${work.words ?? '?'} words · ${work.chaptersText || work.chapterCount}]  ${formatDate(work.fetchedAt)}\n`,
@@ -290,8 +372,23 @@ async function runShow(positional, flags, io) {
     return 0;
   }
   const target = requireOnePositional(positional, 'show');
-  const ref = parseWorkRef(target);
+  const ref = parseAo3Target(target);
   const runtime = getRuntime(flags, io);
+  if (ref.type === 'series') {
+    const data = await runtime.service.getSeries(ref.seriesId);
+    if (!data) {
+      throw new AppError(
+        'NOT_FOUND',
+        `Series ${ref.seriesId} is not cached yet. Run "ao3r read ${ref.sourceUrl}" first.`,
+      );
+    }
+    if (format === 'json' || format === 'md') {
+      writeOut(io, `${JSON.stringify({ ok: true, type: 'series', series: data.series }, null, 2)}\n`);
+      return 0;
+    }
+    writeOut(io, humanSeriesText(data.series, data.works));
+    return 0;
+  }
   const work = await runtime.service.getWork(ref.workId);
   if (!work) {
     throw new AppError('NOT_FOUND', `Work ${ref.workId} is not cached yet. Run "ao3r read ${ref.workId}" first.`);
@@ -299,7 +396,7 @@ async function runShow(positional, flags, io) {
   if (format === 'json' || format === 'md') {
     const meta = { ...work };
     delete meta.content;
-    writeOut(io, `${JSON.stringify({ ok: true, work: meta }, null, 2)}\n`);
+    writeOut(io, `${JSON.stringify({ ok: true, type: 'work', work: meta }, null, 2)}\n`);
     return 0;
   }
   writeOut(io, humanWorkText(work));
@@ -315,8 +412,27 @@ async function runCat(positional, flags, io) {
     return 0;
   }
   const target = requireOnePositional(positional, 'cat');
-  const ref = parseWorkRef(target);
+  const ref = parseAo3Target(target);
   const runtime = getRuntime(flags, io);
+  if (ref.type === 'series') {
+    const data = await runtime.service.getSeries(ref.seriesId);
+    if (!data) {
+      throw new AppError(
+        'NOT_FOUND',
+        `Series ${ref.seriesId} is not cached yet. Run "ao3r read ${ref.sourceUrl}" first.`,
+      );
+    }
+    const content = seriesToMarkdown(data.series, data.works);
+    if (format === 'json') {
+      writeOut(
+        io,
+        `${JSON.stringify({ ok: true, type: 'series', seriesId: ref.seriesId, content }, null, 2)}\n`,
+      );
+      return 0;
+    }
+    writeOut(io, content);
+    return 0;
+  }
   const content = await runtime.service.readContent(ref.workId);
   if (content == null) {
     throw new AppError('NOT_FOUND', `Work ${ref.workId} is not cached yet. Run "ao3r read ${ref.workId}" first.`);
@@ -343,8 +459,50 @@ async function runExport(positional, flags, io) {
   if (type !== 'txt' && type !== 'md') {
     throw new AppError('INVALID_ARGUMENT', '--type must be txt or md');
   }
-  const ref = parseWorkRef(target);
+  const ref = parseAo3Target(target);
   const runtime = getRuntime(flags, io);
+
+  if (ref.type === 'series') {
+    const data = await runtime.service.getSeries(ref.seriesId);
+    if (!data) {
+      throw new AppError(
+        'NOT_FOUND',
+        `Series ${ref.seriesId} is not cached yet. Run "ao3r read ${ref.sourceUrl}" first.`,
+      );
+    }
+    const exported = exportSeries(data.series, data.works, type);
+    const targetPath = flags.output || exported.filename;
+    const savedPath = await writeExportFile(targetPath, exported.content);
+    const bytes = Buffer.byteLength(exported.content, 'utf8');
+    if (format === 'json' || format === 'md') {
+      writeOut(
+        io,
+        `${JSON.stringify(
+          {
+            ok: true,
+            kind: 'series',
+            seriesId: ref.seriesId,
+            title: data.series.title,
+            workCount: data.works.length,
+            type: exported.format,
+            path: savedPath,
+            filename: exported.filename,
+            bytes,
+            chars: exported.content.length,
+          },
+          null,
+          2,
+        )}\n`,
+      );
+      return 0;
+    }
+    writeOut(
+      io,
+      `已导出系列 ${exported.format.toUpperCase()}（${data.works.length} 篇按顺序合并）: ${savedPath} (${bytes} 字节)\n`,
+    );
+    return 0;
+  }
+
   const work = await runtime.service.getWork(ref.workId);
   if (!work) {
     throw new AppError('NOT_FOUND', `Work ${ref.workId} is not cached yet. Run "ao3r read ${ref.workId}" first.`);
@@ -359,6 +517,7 @@ async function runExport(positional, flags, io) {
       `${JSON.stringify(
         {
           ok: true,
+          kind: 'work',
           workId: ref.workId,
           title: work.title,
           type: exported.format,
@@ -393,7 +552,7 @@ async function runStatus(positional, flags, io) {
   const limiter = status.limiter;
   const lines = [
     `数据目录: ${status.dataDir}`,
-    `已保存作品: ${status.worksCount}`,
+    `已保存作品: ${status.worksCount} · 系列: ${status.seriesCount ?? 0}`,
     `抓取模式: ${status.fetchMode}`,
     `限频间隔: ${Math.round(limiter.minIntervalMs / 1000)} 秒 · 冷却期: ${Math.round(limiter.cooldownMs / 1000)} 秒`,
     limiter.coolingDown

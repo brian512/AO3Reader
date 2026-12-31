@@ -60,3 +60,30 @@ test('cache reports corrupt metadata and list skips corrupt entries', async () =
     await fs.rm(dir, { recursive: true, force: true });
   }
 });
+
+test('cache saves, loads and lists series records and validates ids', async () => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'ao3r-cache-'));
+  try {
+    const cache = createCache(dir);
+    assert.equal(await cache.getSeries('9001'), null);
+    assert.deepEqual(await cache.listSeries(), []);
+    await cache.saveSeries({
+      seriesId: '9001',
+      title: 'Test Series',
+      workIds: ['111', '222'],
+      works: [{ workId: '111' }, { workId: '222' }],
+      fetchedAt: '2026-01-01T00:00:00.000Z',
+    });
+    const loaded = await cache.getSeries('9001');
+    assert.equal(loaded.title, 'Test Series');
+    assert.deepEqual(loaded.workIds, ['111', '222']);
+    const list = await cache.listSeries();
+    assert.equal(list.length, 1);
+    await assert.rejects(cache.getSeries('abc'), (error) => error.code === 'INVALID_ARGUMENT');
+    await fs.writeFile(path.join(dir, 'series', '9001', 'meta.json'), '{bad');
+    await assert.rejects(cache.getSeries('9001'), (error) => error.code === 'CACHE_CORRUPT');
+    assert.deepEqual(await cache.listSeries(), []);
+  } finally {
+    await fs.rm(dir, { recursive: true, force: true });
+  }
+});

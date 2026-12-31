@@ -44,13 +44,22 @@ flowchart TD
   STEALTHY -->|成功| PARSE
   STEALTHY -->|SCRAPLING_FAILED 且 mode=auto| SLOT
   SLOT --> HTTP[ScraplingFetcher http<br/>Fetcher.get TLS impersonation]
-  HTTP --> PARSE[parseWorkHtml<br/>检测错误页 + 元数据 + 章节 Markdown]
-  PARSE -->|成功| SAVE[cache.save 原子写 content.md/meta.json]
-  SAVE --> DONE[返回 work + fetchedVia + fallback]
+  HTTP --> PARSE[parseWorkHtml / parseSeriesHtml<br/>检测错误页 + 元数据 + 章节 Markdown]
+  PARSE -->|成功| SAVE[cache.save / cache.saveSeries 原子写]
+  SAVE --> DONE[返回 work/series + fetchedVia + fallback]
   PARSE -->|429/403/页面级限流| COOLDOWN[recordOutcome 写冷却期]
   COOLDOWN --> ERR[抛 typed AppError]
   HTTP -->|429/403/网络/5xx| COOLDOWN
 ```
+
+### 系列同步流程（`ensureSeriesByRef`）
+
+1. `parseAo3Target` 识别 `/series/<id>` → `key=base`，缓存命中（且系列引用的全部作品都已缓存）直接返回 `fromCache:true`。
+2. 逐页抓取系列页：`limiter.withLock(() => fetchThroughChannels(pageUrl, mode, parseSeriesHtml(...)))`；每页都单独走 6s 槽位/冷却/通道降级；解析 `works`（DOM 顺序）、元数据与 `nextPageUrl`，最多 50 页，按 workId 去重保持首次顺序。
+3. 按 `workIds` 顺序逐篇调用 `ensureWorkByRef`：已缓存且非 `refresh` 的作品直接命中缓存不发请求；缺失作品逐个走完整抓取流程（每个真实请求独立等 6s；Cloudflare 挑战约 19s/次，无并发）。
+4. 全部作品成功后写 `series/<id>/meta.json`（含 `workIds`/`works` 摘要/`pageCount`/`fetchedAt`/`fetchedVia`/`fallback`）；中途失败保留已缓存作品，重试可断点续抓。
+5. `refresh=true` 时忽略系列与作品缓存，重新抓系列页并刷新全部作品（仍受限频约束）。
+6. WebUI `/api/works` 返回 `works + series` 聚合书架；系列详情 `/api/series/:id` 按 `workIds` 返回完整作品；导出按 `workIds` 顺序合并。
 
 ## 二、核心状态机
 
@@ -103,18 +112,18 @@ stateDiagram-v2
 
 | 文件 | 关键导出 / 职责 |
 |------|----------------|
-| `src/url.js` | `parseWorkRef(input)`：数字 id、`/works/<id>`、`/works/<id>/chapters/<cid>` 或 `https://archiveofourown.org/...`；白名单域名；拒绝 `/works/search`、`/tags/...`、`/downloads/` 等；输出 `{workId, sourceUrl, canonicalUrl}` |
+| `src/url.js` | `parseAo3Target(input)`：数字 id、`/works/<id>`、`/works/<id>/chapters/<cid>`、`/series/<id>` 或 archiveofourown.org URL，输出 `{type:'work'|'series', ...}`；白名单域名；拒绝 `/works/search`、`/tags/...`、`/downloads/`、`/series/<id>/bookmarks` 等；`parseWorkRef`/`parseSeriesRef` 类型收窄；`isValidWorkId`/`isValidSeriesId` |
 | `src/config.js` | `loadConfig(env)`：默认值、`AO3R_MIN_INTERVAL_MS >= 6000` 校验、Scrapling 解释器（`scraplingPython` 默认 `null`，由 `resolveScraplingPython` 自动选 `.venv/bin/python` 或 `.venv\Scripts\python.exe`，否则 `python3`/`python`）、`venvPythonPath(root, platform)`、脚本路径、超时、headless/realChrome/disableResources/solveCloudflare/impersonate/proxy/userAgent、端口 |
 | `src/errors.js` | `AppError(code, message, {retryAtMs, retryAfterMs, details})`、`toAppError`、退出码/HTTP 状态映射、`toResponseJSON()`；错误码含 `SCRAPLING_UNAVAILABLE`(7)、`SCRAPLING_FAILED`(1) |
-| `src/parser.js` | `parseHtml`、`parseWorkHtml(html,{workId})`、`htmlToMarkdown`、`textOf`、`findAll/findFirst`；错误页检测 |
-| `src/exporter.js` | `workToTxt`（元数据头+简介/注释+章节纯文本）、`workToMarkdown`、`markdownToPlainText`、`safeFilename`（Windows 非法字符/保留名/80 字符截断）、`exportWork(work,'txt'\|'md')`、`writeExportFile`；纯函数可单测 |
-| `src/cache.js` | `createCache(dataDir)` → `get/save/list/has/dirFor`；临时文件 + rename 原子写 |
+| `src/parser.js` | `parseHtml`、`parseWorkHtml(html,{workId})`、`parseSeriesHtml(html,{seriesId,pageUrl})`（系列元数据/有序作品/分页链接）、`htmlToMarkdown`、`textOf`、`findAll/findFirst`；错误页检测 |
+| `src/exporter.js` | `workToTxt`（元数据头+简介/注释+章节纯文本）、`workToMarkdown`、`seriesToTxt`/`seriesToMarkdown`/`exportSeries`（系列头 + 按 `workIds` 顺序合并，`【第 i / N 篇】` 分隔）、`markdownToPlainText`、`safeFilename`（Windows 非法字符/保留名/80 字符截断）、`exportWork(work,'txt'\|'md')`、`writeExportFile`；纯函数可单测 |
+| `src/cache.js` | `createCache(dataDir)` → 作品 `get/save/list/has/dirFor/workDir` + 系列 `getSeries/saveSeries/listSeries/seriesDirFor`；临时文件 + rename 原子写 |
 | `src/rate-limit.js` | `RateLimiter`：`withLock`, `waitForSlot`, `recordOutcome`, `status` |
 | `src/environment.js` | `ensureServeEnvironment(config,{env,log,warn,inspect,autoInstall,runInstall})`：启动环境检查、缺失项提示、自动运行安装器并复查、打印修复建议（不阻断 WebUI 启动）；`runSetupInstaller` 用 `process.execPath` 跨平台执行 `scripts/setup-scrapling.js`；`formatEnvironmentSummary`、`guidanceForIssue` |
 | `src/fetchers.js` | `createScraplingFetcher(config,{mode:'stealthy'\|'http',execImpl,existsSyncImpl})`：检查桥接脚本/解释器是否存在，子进程调用 `<python> <script> <mode> <canonicalUrl>`，解析 JSON、映射 status/challenge/robot 与错误 kind；`inspectEnvironment(config,{execImpl,existsSyncImpl,nodeVersion})` 返回 `{ok,checks,issues}`；`checkScrapling(config,{...})` 执行 `--check`；`detectHtmlBlock`、`parseRetryAfter`、`parseBridgeOutput` |
 | `scripts/scrapling_fetch.py` | 子进程桥接：`StealthyFetcher.fetch`（`headless`, `real_chrome`, `timeout` ms, `retries=1`, `retry_delay=0`, `disable_resources`, `solve_cloudflare`, 可选 `proxy`/`extra_headers`）或 `Fetcher.get`（`timeout` s, `retries=1`, `retry_delay=0`, `impersonate`, `stealthy_headers=True`, 可选 `proxy`/`headers`）；`--check` 输出 Python/Scrapling/浏览器状态；stdout 单个 JSON，日志走 stderr；校验 URL 仅允许 AO3 `/works/` |
 | `scripts/setup-scrapling.js` | 跨平台 Node 安装器（`npm run setup`）：检测/创建 `.venv`（Windows `Scripts\python.exe`，macOS/Linux `bin/python`；Windows 尝试 `python`/`py -3`/`python3`），执行 `pip install --upgrade pip` 与 `pip install "scrapling[fetchers]"` |
-| `src/service.js` | `createService({config,cache,limiter,fetchers,clock,logger})` → `ensureWork/getWork/listWorks/readContent/status`；通道列表 `stealthy`/`http`；降级仅对 `SCRAPLING_FAILED` |
+| `src/service.js` | `createService({config,cache,limiter,fetchers,clock,logger})` → `ensureTarget`（按 `parseAo3Target` 分流 work/series）、`ensureWork`/`ensureSeries`、`getWork`/`getSeries`、`listWorks`/`listSeries`、`readContent`、`status`；通道列表 `stealthy`/`http`；降级仅对 `SCRAPLING_FAILED`；系列逐请求过限频 |
 | `src/runtime.js` | `createRuntime(env, overrides)` 装配 config/cache/limiter/fetchers/service |
 | `src/server.js` | `createServer({service,publicDir})`、`startServer({service,config,port,host})` |
 | `src/cli.js` | `runCli(argv, io)`：命令解析、`--format`、`--via`、`--refresh`、`--no-content`、`setup` 检查 Scrapling；错误输出 |
@@ -136,11 +145,16 @@ stateDiagram-v2
 <dataDir>/                          # 默认 ~/.ao3reader（AO3R_DATA_DIR 可覆盖）
 ├── state.json                      # 限频/冷却状态（RateLimiter）
 ├── fetch.lock                      # 跨进程抓取锁（抓取结束即删）
-└── works/
-    └── <workId>/
-        ├── meta.json               # 元数据 + 抓取溯源（schemaVersion: 1）
-        └── content.md              # 章节 Markdown（UTF-8）
+├── works/
+│   └── <workId>/
+│       ├── meta.json               # 作品元数据 + 抓取溯源（schemaVersion: 1）
+│       └── content.md              # 章节 Markdown（UTF-8）
+└── series/
+    └── <seriesId>/
+        └── meta.json               # 系列元数据 + workIds（有序）+ works 摘要 + 抓取溯源
 ```
+
+`series/<seriesId>/meta.json` 字段：`schemaVersion`、`seriesId`、`url`、`canonicalUrl`、`title`、`creators`、`summary`、`notes`、`begun`、`updated`、`stats{words,works,complete,bookmarks}`、`workIds`（严格按系列顺序）、`works[{workId,title,authors,fandoms}]`、`pageCount`、`fetchedAt`、`fetchedVia`、`fallback`、`fetchedUrl`。系列本身不另存正文，导出/阅读时按 `workIds` 从 `works/` 读取并合并。
 
 `meta.json` 字段（由 `parseWorkHtml().meta` + `service.js` 补充）：
 
@@ -191,16 +205,21 @@ stateDiagram-v2
   - 章节 Markdown 拼接：`## <title>\n\n<body>`；若有 `#work_endnotes` 追加 `## End Notes\n\n<markdown>`；`normalizeMarkdown` 收敛空行到最多 2 个。
 - `htmlToMarkdown` 支持：`p/br/hr`、`h1-h6`、`blockquote`、`ul/ol/li`、`pre/code`、`em/i`、`strong/b`、`s/strike/del`、`a`（相对路径补全为 `https://archiveofourown.org/...`）、`img`（仅 alt → `[image: alt]`）、`table`（th 首行生成表头分隔）、`dl/dt/dd`；`h3.heading`（Summary:/Notes: 等）与 `.landmark` 跳过。
 - 纯函数无 I/O，可用合成 HTML fixture 离线测试（`test/fixtures/work.html`）。
+- **系列页解析（`parseSeriesHtml`）**：
+  - 标题：`#main` 内 `h2.heading`（或 h1），回退 `<title>`；元数据 `dl.series.meta.group` 的 `dt/dd`：Creator(s)（`a[rel~=author]` 或逗号分隔）、Series Begun、Series Updated、Description、Notes、Stats（嵌套 `dl.stats`：words/works/complete/bookmarks）。
+  - 作品列表：`ul.series.work.index.group` 内 `li[id^="work_"]`（或整页 `li#work_<digits>`）；**DOM 顺序即系列顺序**；每个 li 取 `h4.heading a[href^="/works/"]` 标题、`a[rel~=author]` 作者、`h5.fandoms .tag` 原作；按 workId 去重。
+  - 分页：`.pagination`/`.pager` 内的 `a.next_page` / `rel=next` / 文本含 Next/›，或同 `/series/<id>` 路径 `?page=N` 中大于当前页的最小页；返回绝对 `nextPageUrl`（非同系列链接忽略）；最多跟随 50 页（`MAX_SERIES_PAGES`）。
+  - 失败页识别与作品页相同（`detectUnavailablePage`）；无系列元数据/无作品抛 `PARSE_ERROR`。真实页面结构记录见 `docs/solutions/parsing/ao3-series-pages.md`。
 
 ## 六、CLI 与退出码（`src/cli.js`）
 
 | 命令 | 作用 | 关键参数 / 输出 |
 |------|------|----------------|
-| `ao3r read <url\|id>` | 确保作品已缓存并返回（缓存优先） | `--refresh`、`--via auto\|stealthy\|http`、`--format json\|md\|text`、`--no-content`；TTY 默认 `md`（stdout 仅正文，stderr 一行状态），非 TTY 默认 `json` |
-| `ao3r list` | 列出本地书架（无正文） | 非 TTY 默认 `json` |
-| `ao3r show <id\|url>` | 只读元数据（不含正文） | 非 TTY 默认 `json` |
-| `ao3r cat <id\|url>` | 输出 `content.md` | 默认 `md`；`--json` 输出 `{ok,workId,content}` |
-| `ao3r export <id\|url>` | 将缓存作品导出为完整 TXT（或 MD）文件 | `--output/-o <path>`（默认 cwd `<标题>.txt`）；`--type txt\|md`（默认 txt）；`--format json\|text`；只读缓存不触发网络；JSON 返回 `{ok,workId,title,type,path,filename,bytes,chars}` |
+| `ao3r read <url\|id>` | 确保作品或系列已缓存并返回（缓存优先） | `--refresh`、`--via auto\|stealthy\|http`、`--format json\|md\|text`、`--no-content`；支持 `/works/<id>` 与 `/series/<id>`（系列按顺序逐个同步并返回 `{type:'series',series,works}`）；TTY 默认 `md`，非 TTY 默认 `json` |
+| `ao3r list` | 列出本地书架（JSON 含 works+series；文本按系列分组） | 非 TTY 默认 `json` |
+| `ao3r show <id\|url>` | 只读元数据（作品或系列，不含正文） | 非 TTY 默认 `json` |
+| `ao3r cat <id\|url>` | 输出 `content.md`（系列输出按顺序合并的 Markdown） | 默认 `md`；`--json` 输出 `{ok,workId,content}` / `{ok,type:'series',seriesId,content}` |
+| `ao3r export <id\|url>` | 将缓存作品或系列导出为完整 TXT（或 MD）文件 | `--output/-o <path>`（默认 cwd `<标题>.txt`）；`--type txt\|md`（默认 txt）；`--format json\|text`；只读缓存不触发网络；系列严格按 `workIds` 顺序合并；JSON 返回 `{ok,kind,type,path,filename,bytes,chars,...}` |
 | `ao3r status` | 数据目录、作品数、限频状态、通道可用性 | `channels.stealthy{python,script,available}` / `channels.http`；不含敏感信息 |
 | `ao3r serve` | 启动 WebUI | 启动前执行 `ensureServeEnvironment` 环境检查 + 缺失自动安装；`--port`、`--host` |
 | `ao3r setup` | 检查 Scrapling 运行时（调用桥接 `--check`） | 成功输出 `{ok:true,available:true,scraplingVersion,python,bridgePython,script,browser?}`；缺失抛 `SCRAPLING_UNAVAILABLE`(7) |
@@ -215,10 +234,12 @@ stateDiagram-v2
 |------|------|------|------|
 | GET | `/`、`/app.js`、`/style.css`、`/markdown.js`、`/favicon.svg` | — | 静态资源（`public/`，拒绝路径穿越） |
 | GET | `/api/status` | — | `{ok:true, app, dataDir, fetchMode, worksCount, limiter:{...}, channels:{stealthy:{available,python,script},http:{available}}}` |
-| GET | `/api/works` | — | `{ok:true, count, works:[meta...]}`（不含 content） |
+| GET | `/api/works` | — | `{ok:true, count, seriesCount, works:[meta...], series:[...]}`（works 不含 content；series 为系列 meta 列表用于书架聚合） |
+| POST | `/api/works` | JSON `{url, refresh?, via?}`，`Content-Type: application/json`；url 可为作品或系列 | 作品：`{ok:true,type:'work',fromCache,fetchedVia,fallback,work}`；系列：`{ok:true,type:'series',fromCache,fetchedVia,fallback,series,works:[完整作品...]}`；错误映射见上表并在 `Retry-After` 出头 |
 | GET | `/api/works/:id` | — | `{ok:true, work:{...meta, content}}`；无缓存 404 `NOT_FOUND`；非法 id 400 `INVALID_URL` |
 | GET | `/api/works/:id/export?format=txt\|md` | — | 附件下载：TXT 为 `text/plain; charset=utf-8` 完整元数据+章节纯文本；MD 为 `# 标题 + content.md`；`Content-Disposition` 含 ASCII fallback `ao3-<id>.<ext>` 与 RFC 5987 UTF-8 文件名；非法 format 400 `INVALID_ARGUMENT`，未缓存 404 |
-| POST | `/api/works` | JSON `{url, refresh?, via?}`，`Content-Type: application/json` | `{ok:true, fromCache, fetchedVia, fallback, work}`；错误映射见上表并在 `Retry-After` 出头 |
+| GET | `/api/series/:id` | — | `{ok:true, series, works:[按 workIds 顺序的完整作品...]}`；无缓存 404 `NOT_FOUND`；非法 id 400 `INVALID_URL` |
+| GET | `/api/series/:id/export?format=txt\|md` | — | 附件下载：系列头 + 按 `workIds` 顺序合并的全部作品；ASCII fallback `ao3-series-<id>.<ext>` + UTF-8 系列标题文件名；非法 format 400，未缓存 404 |
 
 WebUI 防护：默认只绑定 `127.0.0.1`；POST 要求 JSON Content-Type（否则 415）且若带 `Origin` 必须等于 `http://<Host>`（否则 403）；响应带 CSP（`default-src 'self'; script-src 'self'; style-src 'self'` 等）、`X-Content-Type-Options: nosniff`、`X-Frame-Options: DENY`、`Referrer-Policy: no-referrer`；API `Cache-Control: no-store`。前端 `public/markdown.js` 先 `escapeHtml` 再做有限 Markdown 替换，链接仅允许 `http(s)://`，正文 HTML 不会带入页面。
 
@@ -230,16 +251,16 @@ WebUI 防护：默认只绑定 `127.0.0.1`；POST 要求 JSON Content-Type（否
 
 | 测试文件 | 覆盖 |
 |----------|------|
-| `test/url.test.js` | 合法 id/URL/章节 URL；拒绝搜索/标签/下载/其他域名 |
-| `test/parser.test.js` | DOM 解析、实体、元数据、章节 Markdown、单章（含 `userstuff` 无 `module`）回退、restricted/not found/adult/robot 识别 |
+| `test/url.test.js` | 合法作品/系列 id 与 URL、规范化、拒绝搜索/标签/下载/其他域名/非法 series 路径 |
+| `test/parser.test.js` | DOM 解析、实体、作品元数据、章节 Markdown、单章回退、系列元数据/有序作品/分页链接与系列错误页、restricted/not found/adult/robot 识别 |
 | `test/rate-limit.test.js` | 6s 间隔持久化、冷却 `Retry-After`、`PLATFORM_BLOCKED`、并发锁串行、陈旧锁清理 |
 | `test/fetchers.test.js` | HTML 阻断页检测、Scrapling 桥接脚本静态断言（两处 `retries=1`、AO3 host 校验）、stealthy/http 命令参数与 env、status 429/403/404/5xx/challenge/robot 映射、错误 kind 分类、spawn ENOENT、超时、`--check` |
 | `test/environment.test.js` | `inspectEnvironment`（通过/缺失 Scrapling/浏览器/旧 Node/缺 Python/坏输出/Python 过旧）、`ensureServeEnvironment`（通过/自动安装并复查/`AO3R_AUTO_INSTALL=0`/安装失败）、安装器与脚本跨平台静态断言（Windows `Scripts`/`python.exe`/`scrapling.exe`/`py -3`、无 `/bin/sh`、无 `spawn('sh')`） |
-| `test/service.test.js` | 缓存命中不请求、refresh 等待、auto 降级（仅 `SCRAPLING_FAILED`）重新排队、`SCRAPLING_UNAVAILABLE` 不降级、限频冷却不降级、解析级错误不重试 |
-| `test/cache.test.js` | 原子保存/读取/列表、损坏缓存报告与列表跳过 |
-| `test/exporter.test.js` | Markdown→纯文本（标题/强调/链接/图片/表格/引用）、完整 TXT 头部与章节、MD 导出、非法格式、`safeFilename`（Windows 非法字符/保留名/长标题/中文）、`writeExportFile` |
-| `test/server.test.js` | 静态资源、CSP、API CRUD、缓存、CSRF/Content-Type 校验、404/400、status channels、TXT/MD 导出路由与 `Content-Disposition` |
-| `test/cli.test.js` | 缓存读取 JSON/Markdown、typed error 退出码、冷却快速失败、`setup` 检查成功/缺失、`export` TXT/MD/非法类型/未缓存 |
+| `test/service.test.js` | 缓存命中不请求、refresh 等待、auto 降级（仅 `SCRAPLING_FAILED`）重新排队、`SCRAPLING_UNAVAILABLE` 不降级、限频冷却不降级、解析级错误不重试、系列分页同步/作品顺序/每请求 6s 槽位/系列缓存命中 |
+| `test/cache.test.js` | 作品原子保存/读取/列表、损坏缓存报告与列表跳过、系列记录保存/读取/列表/非法 id/损坏报告 |
+| `test/exporter.test.js` | Markdown→纯文本（标题/强调/链接/图片/表格/引用）、完整 TXT 头部与章节、MD 导出、非法格式、`safeFilename`（Windows 非法字符/保留名/长标题/中文）、`writeExportFile`、系列按顺序合并 TXT/MD 与系列文件名 |
+| `test/server.test.js` | 静态资源、CSP、API CRUD、缓存、CSRF/Content-Type 校验、404/400、status channels、TXT/MD 导出路由与 `Content-Disposition`、系列列表/详情/合并导出、POST 系列同步（分页两页 + 3 篇作品顺序） |
+| `test/cli.test.js` | 缓存读取 JSON/Markdown、typed error 退出码、冷却快速失败、`setup` 检查成功/缺失、`export` TXT/MD/非法类型/未缓存、系列 `list/show/read/export/cat` 按顺序合并 |
 | `test/markdown.test.js` | XSS 转义、javascript 链接拦截、块级/行内渲染与表格 |
 | `test/config.test.js` | 默认值、env 解析（Scrapling 布尔/数值/路径）、非法配置拒绝、macOS/Linux/Windows venv Python 路径 |
 
@@ -249,5 +270,6 @@ WebUI 防护：默认只绑定 `127.0.0.1`；POST 要求 JSON Content-Type（否
 - [`ROADMAP.md`](../ROADMAP.md) — 唯一进度真源与待办 P2-xx
 - [`docs/solutions/integration-issues/scrapling-ao3-fetch.md`](../solutions/integration-issues/scrapling-ao3-fetch.md) — Scrapling 桥接、Cloudflare 托管挑战（`solve_cloudflare`）、`retries=1` 与错误分类
 - [`docs/solutions/parsing/single-chapter-work-body.md`](../solutions/parsing/single-chapter-work-body.md) — 单章作品 `div.userstuff` 无 `module` / 无 `chapter-N` 的解析回退
+- [`docs/solutions/parsing/ao3-series-pages.md`](../solutions/parsing/ao3-series-pages.md) — 系列页结构、作品顺序、分页与逐请求限频同步
 - [`docs/brainstorms/2026-12-31-ao3-reader-requirements.md`](../brainstorms/2026-12-31-ao3-reader-requirements.md) — 需求与范围 origin（含改用 Scrapling 的修订）
 - [`docs/plans/2026-12-31-01-feature-ao3-reader-plan.md`](../plans/2026-12-31-01-feature-ao3-reader-plan.md) — 实施计划与验证记录

@@ -211,3 +211,57 @@ test('parse-level login/restricted errors are not retried on another channel', a
     await h.close();
   }
 });
+
+test('series sync fetches paginated series pages then works in order through rate slots', async () => {
+  const seriesPage = await fs.readFile(path.join(here, 'fixtures', 'series.html'), 'utf8');
+  const page2 =
+    '<div id="main"><h2 class="heading">Test Series</h2><dl class="series meta group"><dt>Creator:</dt><dd><a rel="author">test_creator</a></dd></dl><ul class="series work index group"><li id="work_333" class="work blurb"><div class="header module"><h4 class="heading"><a href="/works/333">Third Story</a> by <a rel="author">four</a></h4></div></li></ul></div>';
+  const h = await makeHarness({
+    stealthyFetch: async (url) => {
+      if (url.includes('/series/9001')) {
+        return {
+          html: url.includes('page=2') ? page2 : seriesPage,
+          finalUrl: url,
+          via: 'stealthy',
+        };
+      }
+      return { html: fixture, finalUrl: url, via: 'stealthy' };
+    },
+  });
+  try {
+    const result = await h.service.ensureSeries('https://archiveofourown.org/series/9001');
+    assert.equal(result.fromCache, false);
+    assert.equal(result.fetchedVia, 'stealthy');
+    assert.equal(result.series.title, 'Test Series');
+    assert.deepEqual(result.series.workIds, ['111', '222', '333']);
+    assert.equal(result.series.pageCount, 2);
+    assert.equal(result.works.length, 3);
+    assert.deepEqual(
+      result.works.map((work) => work.workId),
+      ['111', '222', '333'],
+    );
+    assert.equal(h.calls.length, 5);
+    assert.match(h.calls[0].url, /\/series\/9001\?view_adult=true$/);
+    assert.match(h.calls[1].url, /\/series\/9001\?page=2$/);
+    assert.match(h.calls[2].url, /\/works\/111\?view_full_work=true/);
+    assert.match(h.calls[4].url, /\/works\/333\?view_full_work=true/);
+    assert.deepEqual(h.clock.sleeps, [6000, 6000, 6000, 6000]);
+
+    const cached = await h.service.ensureSeries('https://archiveofourown.org/series/9001');
+    assert.equal(cached.fromCache, true);
+    assert.equal(cached.fetchedVia, 'cache');
+    assert.equal(cached.works.length, 3);
+    assert.equal(h.calls.length, 5);
+    assert.equal((await h.service.listSeries()).length, 1);
+    assert.equal((await h.service.getSeries('9001')).series.title, 'Test Series');
+    const target = await h.service.ensureTarget('https://archiveofourown.org/series/9001');
+    assert.equal(target.type, 'series');
+    assert.equal(target.fromCache, true);
+
+    const viaTarget = await h.service.ensureTarget('555555');
+    assert.equal(viaTarget.type, 'work');
+    assert.equal(viaTarget.work.workId, '555555');
+  } finally {
+    await h.close();
+  }
+});

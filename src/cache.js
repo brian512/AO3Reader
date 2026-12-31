@@ -11,7 +11,7 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { AppError } from './errors.js';
-import { isValidWorkId } from './url.js';
+import { isValidWorkId, isValidSeriesId } from './url.js';
 
 const SCHEMA_VERSION = 1;
 
@@ -23,12 +23,20 @@ async function writeAtomic(filePath, data) {
 
 export function createCache(dataDir) {
   const worksDir = path.join(dataDir, 'works');
+  const seriesDir = path.join(dataDir, 'series');
 
   function workDir(workId) {
     if (!isValidWorkId(workId)) {
       throw new AppError('INVALID_ARGUMENT', `Invalid work id: "${workId}"`);
     }
     return path.join(worksDir, String(workId));
+  }
+
+  function seriesDirFor(seriesId) {
+    if (!isValidSeriesId(seriesId)) {
+      throw new AppError('INVALID_ARGUMENT', `Invalid series id: "${seriesId}"`);
+    }
+    return path.join(seriesDir, String(seriesId));
   }
 
   async function get(workId) {
@@ -111,9 +119,88 @@ export function createCache(dataDir) {
     }
   }
 
+  async function getSeries(seriesId) {
+    const dir = seriesDirFor(seriesId);
+    let raw;
+    try {
+      raw = await fs.readFile(path.join(dir, 'meta.json'), 'utf8');
+    } catch (error) {
+      if (error.code === 'ENOENT') return null;
+      throw error;
+    }
+    let meta;
+    try {
+      meta = JSON.parse(raw);
+    } catch (error) {
+      throw new AppError('CACHE_CORRUPT', `Cached series metadata for ${seriesId} is not valid JSON`, {
+        cause: error,
+      });
+    }
+    if (
+      !meta ||
+      typeof meta !== 'object' ||
+      meta.seriesId !== String(seriesId) ||
+      !Array.isArray(meta.workIds)
+    ) {
+      throw new AppError('CACHE_CORRUPT', `Cached series metadata for ${seriesId} is invalid`);
+    }
+    return meta;
+  }
+
+  async function saveSeries(meta) {
+    const seriesId = String(meta.seriesId || '');
+    const dir = seriesDirFor(seriesId);
+    await fs.mkdir(dir, { recursive: true });
+    const record = {
+      schemaVersion: SCHEMA_VERSION,
+      ...meta,
+      seriesId,
+    };
+    await writeAtomic(path.join(dir, 'meta.json'), `${JSON.stringify(record, null, 2)}\n`);
+    return record;
+  }
+
+  async function listSeries() {
+    let entries = [];
+    try {
+      entries = await fs.readdir(seriesDir, { withFileTypes: true });
+    } catch (error) {
+      if (error.code === 'ENOENT') return [];
+      throw error;
+    }
+    const list = [];
+    for (const entry of entries) {
+      if (!entry.isDirectory() || !isValidSeriesId(entry.name)) continue;
+      try {
+        const raw = await fs.readFile(path.join(seriesDir, entry.name, 'meta.json'), 'utf8');
+        const meta = JSON.parse(raw);
+        if (meta && typeof meta === 'object' && String(meta.seriesId) === entry.name) {
+          list.push(meta);
+        }
+      } catch {
+        // Skip corrupt series entries when listing; getSeries reports details.
+      }
+    }
+    list.sort((a, b) => String(b.fetchedAt || '').localeCompare(String(a.fetchedAt || '')));
+    return list;
+  }
+
   function dirFor(workId) {
     return workDir(workId);
   }
 
-  return { worksDir, get, save, list, has, dirFor, workDir };
+  return {
+    worksDir,
+    seriesDir,
+    get,
+    save,
+    list,
+    has,
+    dirFor,
+    workDir,
+    getSeries,
+    saveSeries,
+    listSeries,
+    seriesDirFor,
+  };
 }

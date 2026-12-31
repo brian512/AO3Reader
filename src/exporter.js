@@ -147,6 +147,74 @@ export function exportWork(work, format = 'txt') {
   throw new AppError('INVALID_ARGUMENT', `Export format must be txt or md, got "${format}"`);
 }
 
+function seriesMetaLines(series, works) {
+  const lines = [`《${series.title || 'Untitled Series'}》`];
+  const creators = Array.isArray(series.creators) ? series.creators.filter(Boolean) : [];
+  if (creators.length) lines.push(`作者：${creators.join(', ')}`);
+  const info = [];
+  if (works.length) info.push(`作品数：${works.length}`);
+  const totalWords = works.reduce((sum, work) => sum + (Number(work.words) || 0), 0);
+  if (totalWords > 0) info.push(`总字数：${totalWords}`);
+  if (info.length) lines.push(info.join('  '));
+  const dates = [];
+  if (series.begun) dates.push(`系列开始：${series.begun}`);
+  if (series.updated) dates.push(`最后更新：${series.updated}`);
+  if (dates.length) lines.push(dates.join('  '));
+  if (series.url) lines.push(`原文：${series.url}`);
+  return lines;
+}
+
+export function seriesToTxt(series, works) {
+  const parts = [seriesMetaLines(series, works).join('\n')];
+  const summary = String(series.summary || '').trim();
+  if (summary) parts.push(`【系列简介】\n${summary}`);
+  const notes = String(series.notes || '').trim();
+  if (notes) parts.push(`【系列注释】\n${notes}`);
+  works.forEach((work, index) => {
+    const divider = '========================================';
+    parts.push(
+      `${divider}\n【第 ${index + 1} / ${works.length} 篇】\n${divider}\n\n${workToTxt(work).trimEnd()}`,
+    );
+  });
+  return `${parts.join('\n\n').replace(/\n{3,}/g, '\n\n').trimEnd()}\n`;
+}
+
+export function seriesToMarkdown(series, works) {
+  const parts = [`# 系列：${series.title || 'Untitled Series'}`];
+  const creators = Array.isArray(series.creators) ? series.creators.filter(Boolean) : [];
+  if (creators.length) parts.push(`作者：${creators.join(', ')}`);
+  if (series.url) parts.push(`原文：${series.url}`);
+  if (String(series.summary || '').trim()) parts.push(`> ${String(series.summary).trim()}`);
+  works.forEach((work, index) => {
+    parts.push(`---\n\n## 第 ${index + 1} 篇\n\n${workToMarkdown(work).trimEnd()}`);
+  });
+  return `${parts.join('\n\n')}\n`;
+}
+
+export function exportSeries(series, works, format = 'txt') {
+  const type = String(format || 'txt').toLowerCase();
+  const fallbackId = `series-${series.seriesId || 'unknown'}`;
+  if (type === 'txt') {
+    return {
+      format: 'txt',
+      extension: 'txt',
+      mime: 'text/plain; charset=utf-8',
+      filename: safeFilename(series.title, 'txt', fallbackId),
+      content: seriesToTxt(series, works),
+    };
+  }
+  if (type === 'md') {
+    return {
+      format: 'md',
+      extension: 'md',
+      mime: 'text/markdown; charset=utf-8',
+      filename: safeFilename(series.title, 'md', fallbackId),
+      content: seriesToMarkdown(series, works),
+    };
+  }
+  throw new AppError('INVALID_ARGUMENT', `Export format must be txt or md, got "${format}"`);
+}
+
 export async function writeExportFile(filePath, content) {
   const resolved = path.resolve(filePath);
   await fs.mkdir(path.dirname(resolved), { recursive: true });

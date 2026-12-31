@@ -33,7 +33,7 @@ audience: ai-agent
 - [x] `src/service.js`：缓存命中不触碰限频器；锁内复查；auto 降级仅对 `OPENCLI_UNAVAILABLE/OPENCLI_FAILED` 且重新 `waitForSlot`；429/403/解析错误不降级。
 - [x] `src/cli.js` + `bin/ao3r.js`：命令、格式、错误输出、退出码、`serve`/`setup`。
 - [x] `src/server.js` + `public/{index.html,style.css,app.js,markdown.js,favicon.svg}`：WebUI 与 API。
-- [x] 测试：12 个测试文件共 48 项，全部通过（`node --test`，当前机器 Node v24.18.1 + Python 3.11 / Scrapling 0.5.4）。
+- [x] 测试：12 个测试文件共 55 项，全部通过（`node --test`，当前机器 Node v24.18.1 + Python 3.11 / Scrapling 0.5.4）。
 - [x] `npm run setup` 安装适配器到 `~/.opencli/clis/ao3/page.js`；`opencli validate ao3` → PASS（1 command，0 errors / 0 warnings）。
 - [x] 真实低频验证：`AO3R_DATA_DIR=/tmp/ao3r-live node bin/ao3r.js read 62407186 --via http --format json` 成功（元数据 9 章 / 9965 words / 19384 字符正文），重复读取命中缓存不发请求；`status` 显示限频等待。
 - [x] UI 验证：本地 serve + headless Chrome 截图核对书架/阅读器/表格/状态胶囊，随后清理临时目录与截图。
@@ -80,6 +80,17 @@ audience: ai-agent
 - WebUI 增加「下载 .txt」按钮，走 `GET /api/works/:id/export?format=txt`（附件下载，`Content-Disposition` 含 UTF-8 文件名与 ASCII fallback）；同时支持 `?format=md`。
 - CLI 新增 `ao3r export <id> [--output/-o <path>] [--type txt|md] [--format json|text]`；只读本地缓存，不触发网络请求。
 - 实测缓存作品 85531666 导出 TXT 成功（21110 bytes / 7582 chars，文件名《在昨天的明天相爱.txt》，无 `##` Markdown 标记）；测试增至 48 项全部通过。
+
+### 阶段五：连载 / 系列 / 分页与书架聚合导出
+
+- 范围扩展：`src/url.js` 新增 `parseAo3Target`（`/works/<id>` + `/series/<id>`）与 `parseSeriesRef`；`scripts/scrapling_fetch.py` URL 白名单同步支持 `/series/`。
+- 解析实机校验：用 Scrapling 抓取真实系列页（series 4824256）检查 DOM：`dl.series.meta.group`、`ul.series.work.index.group > li#work_<id>`、DOM 顺序即系列顺序；实现 `parseSeriesHtml`（元数据/统计/作品列表/`.pagination` next 或 `?page=N` 分页）并做合成 fixture `test/fixtures/series.html`。
+- 缓存：`series/<seriesId>/meta.json`（`workIds` 有序、`works` 摘要、`pageCount`、溯源）及 `getSeries/saveSeries/listSeries`。
+- 服务：`ensureTarget` 分流作品/系列；`ensureSeriesByRef` 逐页抓系列页再按顺序逐篇调用 `ensureWorkByRef`，每个真实请求独立经限频槽位（无并发），默认跳过已缓存作品，`refresh` 刷新全部；全部成功后才保存系列记录。
+- CLI：`read/show/cat/list/export` 支持系列链接；`export <series-url>` 按顺序合并；`list --json` 增加 `series`/`seriesCount`。
+- WebUI：`/api/works` 返回 `works+series`；新增 `/api/series/:id`、`/api/series/:id/export`；书架按系列分组（系列卡片 + 子作品），系列聚合阅读页按顺序渲染全部作品，支持系列 TXT/MD 合并下载与重新同步。
+- 导出：`seriesToTxt` / `seriesToMarkdown` / `exportSeries`（系列头 + `【第 i / N 篇】` 分隔，顺序严格来自 `workIds`）。
+- 测试增至 55 项全部通过（覆盖系列分页、顺序、限频槽位、缓存命中、API/CLI/导出合并）。
 
 ## 遗留
 

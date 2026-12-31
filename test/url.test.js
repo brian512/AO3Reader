@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { parseWorkRef, isValidWorkId } from '../src/url.js';
+import { parseAo3Target, parseSeriesRef, parseWorkRef, isValidWorkId, isValidSeriesId } from '../src/url.js';
 
 test('accepts numeric ids, work paths and work/chapter URLs', () => {
   assert.equal(parseWorkRef('62407186').workId, '62407186');
@@ -47,4 +47,28 @@ test('isValidWorkId only accepts digits', () => {
   assert.equal(isValidWorkId('123'), true);
   assert.equal(isValidWorkId('12a'), false);
   assert.equal(isValidWorkId(''), false);
+  assert.equal(isValidSeriesId('456'), true);
+  assert.equal(isValidSeriesId('x'), false);
+});
+
+test('accepts series links via parseAo3Target / parseSeriesRef', () => {
+  const fromUrl = parseAo3Target('https://archiveofourown.org/series/4824256?page=2');
+  assert.equal(fromUrl.type, 'series');
+  assert.equal(fromUrl.seriesId, '4824256');
+  assert.equal(fromUrl.sourceUrl, 'https://archiveofourown.org/series/4824256');
+  assert.equal(fromUrl.canonicalUrl, 'https://archiveofourown.org/series/4824256?view_adult=true');
+  assert.equal(parseAo3Target('/series/42').seriesId, '42');
+  assert.equal(parseAo3Target('series/42').seriesId, '42');
+  assert.equal(parseSeriesRef('https://archiveofourown.org/series/42').seriesId, '42');
+  assert.equal(parseAo3Target('123').type, 'work');
+  assert.throws(() => parseWorkRef('https://archiveofourown.org/series/42'), (error) => error.code === 'INVALID_URL');
+  assert.throws(() => parseSeriesRef('123'), (error) => error.code === 'INVALID_URL');
+  for (const bad of [
+    'https://archiveofourown.org/series/abc',
+    'https://archiveofourown.org/series/42/bookmarks',
+    'https://archiveofourown.org/series',
+    'https://evil.example/series/42',
+  ]) {
+    assert.throws(() => parseAo3Target(bad), (error) => error.code === 'INVALID_URL');
+  }
 });

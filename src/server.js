@@ -8,8 +8,8 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { AppError, toAppError } from './errors.js';
-import { isValidWorkId } from './url.js';
-import { exportWork } from './exporter.js';
+import { isValidWorkId, isValidSeriesId } from './url.js';
+import { exportWork, exportSeries } from './exporter.js';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const DEFAULT_PUBLIC_DIR = path.resolve(here, '..', 'public');
@@ -96,6 +96,17 @@ function assertJsonPost(req) {
   }
 }
 
+function sendExport(res, exported, asciiName) {
+  res.writeHead(200, {
+    'Content-Type': exported.mime,
+    'Content-Length': Buffer.byteLength(exported.content, 'utf8'),
+    'Content-Disposition': `attachment; filename="${asciiName}"; filename*=UTF-8''${encodeURIComponent(exported.filename)}`,
+    'Cache-Control': 'no-store',
+    ...SECURITY_HEADERS,
+  });
+  res.end(exported.content);
+}
+
 async function serveStatic(req, res, pathname, publicDir) {
   if (req.method !== 'GET' && req.method !== 'HEAD') {
     sendText(res, 405, 'Method Not Allowed\n');
@@ -153,7 +164,14 @@ export function createServer({ service, publicDir = DEFAULT_PUBLIC_DIR } = {}) {
 
       if (pathname === '/api/works' && req.method === 'GET') {
         const works = await service.listWorks();
-        sendJson(res, 200, { ok: true, count: works.length, works });
+        const series = await service.listSeries();
+        sendJson(res, 200, {
+          ok: true,
+          count: works.length,
+          seriesCount: series.length,
+          works,
+          series,
+        });
         return;
       }
 
@@ -165,9 +183,22 @@ export function createServer({ service, publicDir = DEFAULT_PUBLIC_DIR } = {}) {
         }
         const refresh = body.refresh === true;
         const via = typeof body.via === 'string' && body.via ? body.via : null;
-        const result = await service.ensureWork(body.url, { refresh, via });
+        const result = await service.ensureTarget(body.url, { refresh, via });
+        if (result.type === 'series') {
+          sendJson(res, 200, {
+            ok: true,
+            type: 'series',
+            fromCache: result.fromCache,
+            fetchedVia: result.fetchedVia,
+            fallback: Boolean(result.fallback),
+            series: result.series,
+            works: result.works,
+          });
+          return;
+        }
         sendJson(res, 200, {
           ok: true,
+          type: 'work',
           fromCache: result.fromCache,
           fetchedVia: result.fetchedVia,
           fallback: Boolean(result.fallback),
@@ -190,15 +221,41 @@ export function createServer({ service, publicDir = DEFAULT_PUBLIC_DIR } = {}) {
         }
         const format = (url.searchParams.get('format') || 'txt').toLowerCase();
         const exported = exportWork(work, format);
-        const asciiName = `ao3-${workId}.${exported.extension}`;
-        res.writeHead(200, {
-          'Content-Type': exported.mime,
-          'Content-Length': Buffer.byteLength(exported.content, 'utf8'),
-          'Content-Disposition': `attachment; filename="${asciiName}"; filename*=UTF-8''${encodeURIComponent(exported.filename)}`,
-          'Cache-Control': 'no-store',
-          ...SECURITY_HEADERS,
-        });
-        res.end(exported.content);
+        sendExport(res, exported, `ao3-${workId}.${exported.extension}`);
+        return;
+      }
+
+      const seriesExportMatch = pathname.match(/^\/api\/series\/([^/]+)\/export$/);
+      if (seriesExportMatch && req.method === 'GET') {
+        const seriesId = decodeURIComponent(seriesExportMatch[1]);
+        if (!isValidSeriesId(seriesId)) {
+          throw new AppError('INVALID_URL', `Invalid series id: "${seriesId}"`);
+        }
+        const data = await service.getSeries(seriesId);
+        if (!data) {
+          throw new AppError('NOT_FOUND', `Series ${seriesId} is not in the local library.`, {
+            httpStatus: 404,
+          });
+        }
+        const format = (url.searchParams.get('format') || 'txt').toLowerCase();
+        const exported = exportSeries(data.series, data.works, format);
+        sendExport(res, exported, `ao3-series-${seriesId}.${exported.extension}`);
+        return;
+      }
+
+      const seriesMatch = pathname.match(/^\/api\/series\/([^/]+)$/);
+      if (seriesMatch && req.method === 'GET') {
+        const seriesId = decodeURIComponent(seriesMatch[1]);
+        if (!isValidSeriesId(seriesId)) {
+          throw new AppError('INVALID_URL', `Invalid series id: "${seriesId}"`);
+        }
+        const data = await service.getSeries(seriesId);
+        if (!data) {
+          throw new AppError('NOT_FOUND', `Series ${seriesId} is not in the local library.`, {
+            httpStatus: 404,
+          });
+        }
+        sendJson(res, 200, { ok: true, series: data.series, works: data.works });
         return;
       }
 

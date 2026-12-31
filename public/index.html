@@ -30,14 +30,14 @@
             type="text"
             inputmode="url"
             spellcheck="false"
-            placeholder="粘贴 AO3 作品链接或作品 ID，例如 62407186"
+            placeholder="粘贴 AO3 作品链接、系列链接或作品 ID"
             required
           />
           <button id="fetch-btn" type="submit">保存到书架</button>
         </form>
         <p class="fetch-hint">
-          仅支持 <code>archiveofourown.org/works/&lt;id&gt;</code> 单篇公开作品；不做搜索、列表翻页、批量或登录。
-          已保存的作品直接命中本地缓存，不产生请求。
+          支持单篇作品 <code>archiveofourown.org/works/&lt;id&gt;</code> 与系列 <code>archiveofourown.org/series/&lt;id&gt;</code>；
+          系列会按顺序同步全部作品并聚合在书架，导出时按顺序合并。已保存的内容直接命中本地缓存。
         </p>
         <div id="fetch-error" class="alert" role="alert" hidden></div>
       </section>
@@ -84,6 +84,28 @@
             <div id="work-tags" class="tag-cloud"></div>
             <div id="work-content" class="prose"></div>
             <footer id="work-footer" class="work-footer"></footer>
+          </article>
+          <article id="reader-series" hidden>
+            <header class="work-header">
+              <div class="work-origin">
+                <span id="series-id"></span>
+                <span class="dot">·</span>
+                <span id="series-saved"></span>
+              </div>
+              <h1 id="series-title"></h1>
+              <p id="series-creators" class="byline"></p>
+              <div id="series-chips" class="chips"></div>
+              <div class="work-actions">
+                <a id="series-download-txt-btn" class="ghost-btn" href="#" download>下载系列 .txt</a>
+                <a id="series-download-md-btn" class="ghost-btn" href="#" download>下载系列 .md</a>
+                <a id="series-ao3-link" class="ghost-btn" href="#" target="_blank" rel="noopener noreferrer">在 AO3 打开</a>
+                <button id="series-refresh-btn" type="button" class="ghost-btn">重新同步系列</button>
+              </div>
+            </header>
+            <div id="series-summary" class="summary" hidden></div>
+            <div id="series-notes" class="notes-box" hidden></div>
+            <div id="series-meta" class="work-footer"></div>
+            <div id="series-content"></div>
           </article>
         </section>
       </div>

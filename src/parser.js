@@ -828,3 +828,232 @@ function chapterTitleFromSingle(root) {
   const text = textOf(titleEl);
   return /^chapter text$/i.test(text) ? '' : text;
 }
+
+function relHas(node, token) {
+  return String(node?.attrs?.rel || '')
+    .split(/\s+/)
+    .includes(token);
+}
+
+function isInsidePagination(node) {
+  let parent = node?.parent || null;
+  let depth = 0;
+  while (parent && depth < 8) {
+    if (parent.type === 'element') {
+      const tokens = String(parent.attrs?.class || '').split(/\s+/);
+      if (tokens.includes('pagination') || tokens.includes('pager')) return true;
+    }
+    parent = parent.parent || null;
+    depth += 1;
+  }
+  return false;
+}
+
+function findSeriesNextPageUrl(dom, pageUrl, seriesId) {
+  const anchors = findAll(dom, (n) => n.tag === 'a' && Boolean(n.attrs?.href));
+  const isNextSignal = (a) => {
+    const classes = String(a.attrs?.class || '');
+    const relTokens = String(a.attrs?.rel || '').split(/\s+/);
+    const text = textOf(a).trim();
+    return (
+      relTokens.includes('next') ||
+      /(^|\s)(next|next_page)(\s|$)/i.test(classes) ||
+      /^(next|下一页|下一頁)\b/i.test(text) ||
+      /[›»]/.test(text)
+    );
+  };
+
+  let href = '';
+  const paginationAnchors = anchors.filter((a) => isInsidePagination(a) || isNextSignal(a));
+  const nextAnchor = paginationAnchors.find(isNextSignal);
+  if (nextAnchor) {
+    href = nextAnchor.attrs.href;
+  } else {
+    let current = 1;
+    try {
+      current = Number.parseInt(new URL(pageUrl).searchParams.get('page') || '1', 10) || 1;
+    } catch {
+      current = 1;
+    }
+    const candidates = [];
+    for (const anchor of paginationAnchors) {
+      try {
+        const resolved = new URL(anchor.attrs.href, pageUrl);
+        if (resolved.hostname !== 'archiveofourown.org' && resolved.hostname !== 'www.archiveofourown.org') {
+          continue;
+        }
+        if (resolved.pathname !== `/series/${seriesId}` && resolved.pathname !== `/series/${seriesId}/`) {
+          continue;
+        }
+        const page = Number.parseInt(resolved.searchParams.get('page') || '', 10);
+        if (Number.isFinite(page) && page > current) {
+          candidates.push({ page, url: resolved.href });
+        }
+      } catch {
+        // ignore malformed href
+      }
+    }
+    candidates.sort((a, b) => a.page - b.page);
+    if (candidates.length) href = candidates[0].url;
+  }
+  if (!href) return null;
+  try {
+    const resolved = new URL(href, pageUrl);
+    if (resolved.hostname !== 'archiveofourown.org' && resolved.hostname !== 'www.archiveofourown.org') {
+      return null;
+    }
+    if (resolved.pathname !== `/series/${seriesId}` && resolved.pathname !== `/series/${seriesId}/`) {
+      return null;
+    }
+    if (resolved.href === pageUrl) return null;
+    return resolved.href;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Parse an AO3 series page (one listing page).
+ * Returns ordered works as displayed by AO3 (series order) plus next page URL
+ * if the listing is paginated.
+ */
+export function parseSeriesHtml(html, { seriesId = '', pageUrl = AO3_ORIGIN } = {}) {
+  const dom = parseHtml(html);
+  const pageText = textOf(dom);
+  const main = findFirst(dom, (n) => n.attrs?.id === 'main') || dom;
+  const heading =
+    findFirst(main, (n) => n.tag === 'h2' && hasClass(n, 'heading')) ||
+    findFirst(main, (n) => n.tag === 'h1');
+  const metaDl = findFirst(
+    dom,
+    (n) => n.tag === 'dl' && hasClass(n, 'series') && hasClass(n, 'meta'),
+  );
+  if (!metaDl && !heading) {
+    detectUnavailablePage(dom, pageText);
+    throw new AppError('PARSE_ERROR', 'AO3 page did not contain a series record.');
+  }
+
+  let title = heading ? textOf(heading) : '';
+  if (!title) {
+    const titleNode = findFirst(dom, (n) => n.tag === 'title');
+    title = titleNode
+      ? rawTextOf(titleNode).replace(/\s*\[Archive of Our Own\]\s*$/i, '').trim()
+      : '';
+  }
+
+  const meta = {
+    title: title || `Series ${seriesId}`,
+    creators: [],
+    summary: '',
+    notes: '',
+    begun: '',
+    updated: '',
+    stats: { words: null, works: null, complete: null, bookmarks: null },
+  };
+
+  if (metaDl) {
+    let pending = '';
+    for (const child of metaDl.children || []) {
+      if (child.type !== 'element') continue;
+      if (child.tag === 'dt') {
+        pending = textOf(child).replace(/:\s*$/, '').trim().toLowerCase();
+        continue;
+      }
+      if (child.tag !== 'dd' || !pending) continue;
+      if (pending.startsWith('creator')) {
+        const links = findAll(
+          child,
+          (n) => n.tag === 'a' && (relHas(n, 'author') || String(n.attrs?.href || '').startsWith('/users/')),
+        );
+        const names = links.map((n) => textOf(n)).filter(Boolean);
+        meta.creators = names.length ? uniqueList(names) : uniqueList(textOf(child).split(/\s*,\s*/));
+      } else if (pending.includes('begun')) {
+        meta.begun = textOf(child);
+      } else if (pending.includes('updated')) {
+        meta.updated = textOf(child);
+      } else if (pending === 'description') {
+        meta.summary = textOf(child);
+      } else if (pending === 'notes') {
+        meta.notes = textOf(child);
+      } else if (pending === 'stats') {
+        const statsDl = findFirst(child, (n) => n.tag === 'dl' && hasClass(n, 'stats'));
+        if (statsDl) {
+          let statKey = '';
+          for (const statChild of statsDl.children || []) {
+            if (statChild.type !== 'element') continue;
+            if (statChild.tag === 'dt') {
+              const tokens = String(statChild.attrs?.class || '').split(/\s+/);
+              const label = textOf(statChild).toLowerCase();
+              if (tokens.includes('words') || label.startsWith('words')) statKey = 'words';
+              else if (tokens.includes('works') || label.startsWith('works')) statKey = 'works';
+              else if (label.startsWith('complete')) statKey = 'complete';
+              else if (tokens.includes('bookmarks') || label.startsWith('bookmarks')) statKey = 'bookmarks';
+              else statKey = '';
+              continue;
+            }
+            if (statChild.tag !== 'dd' || !statKey) continue;
+            const value = textOf(statChild);
+            if (statKey === 'words') meta.stats.words = parseNumber(value);
+            else if (statKey === 'works') meta.stats.works = parseNumber(value);
+            else if (statKey === 'complete') meta.stats.complete = /^(yes|true|complete)\b/i.test(value);
+            else if (statKey === 'bookmarks') meta.stats.bookmarks = parseNumber(value);
+            statKey = '';
+          }
+        }
+      }
+      pending = '';
+    }
+  }
+
+  const worksContainer =
+    findFirst(
+      dom,
+      (n) =>
+        (n.tag === 'ul' || n.tag === 'ol') && hasClass(n, 'series') && hasClass(n, 'work'),
+    ) || dom;
+  const workNodes = findAll(
+    worksContainer,
+    (n) => n.tag === 'li' && /^work_\d+$/.test(String(n.attrs?.id || '')),
+  );
+  const works = [];
+  const seen = new Set();
+  for (const node of workNodes) {
+    const workId = String(node.attrs.id).slice('work_'.length);
+    if (!/^\d+$/.test(workId) || seen.has(workId)) continue;
+    const header = findFirst(node, (n) => n.tag === 'h4' && hasClass(n, 'heading')) || node;
+    const titleLink =
+      findFirst(
+        header,
+        (n) => n.tag === 'a' && /^\/works\/\d+/.test(String(n.attrs?.href || '')),
+      ) ||
+      findFirst(
+        node,
+        (n) => n.tag === 'a' && /^\/works\/\d+/.test(String(n.attrs?.href || '')),
+      );
+    const workTitle = titleLink ? textOf(titleLink) : '';
+    const authors = uniqueList(
+      findAll(header, (n) => n.tag === 'a' && relHas(n, 'author'))
+        .map((n) => textOf(n))
+        .filter(Boolean),
+    );
+    const fandomHeading = findFirst(node, (n) => n.tag === 'h5' && hasClass(n, 'fandoms'));
+    const fandoms = fandomHeading
+      ? uniqueList(findAll(fandomHeading, (n) => hasClass(n, 'tag')).map((n) => textOf(n)).filter(Boolean))
+      : [];
+    seen.add(workId);
+    works.push({
+      workId,
+      title: workTitle || `Work ${workId}`,
+      authors,
+      fandoms,
+    });
+  }
+
+  if (!works.length) {
+    detectUnavailablePage(dom, pageText);
+    throw new AppError('PARSE_ERROR', 'AO3 series page did not contain readable works.');
+  }
+
+  const nextPageUrl = findSeriesNextPageUrl(dom, pageUrl, seriesId);
+  return { meta, works, nextPageUrl };
+}

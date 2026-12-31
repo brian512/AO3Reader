@@ -11,12 +11,14 @@ place that decides when another request is allowed.
 """
 import json
 import os
+import re
 import shutil
 import sys
 import time
 from urllib.parse import urlparse
 
 ALLOWED_HOSTS = {"archiveofourown.org", "www.archiveofourown.org"}
+ALLOWED_PATH_RE = re.compile(r"^/(?:works/\d+(?:/chapters/\d+)?|series/\d+)/?$")
 
 
 def emit(payload):
@@ -311,14 +313,14 @@ def main():
     if (
         parsed.scheme != "https"
         or (parsed.hostname or "").lower() not in ALLOWED_HOSTS
-        or not (parsed.path.startswith("/works/"))
+        or not ALLOWED_PATH_RE.match(parsed.path or "")
     ):
         emit(
             {
                 "ok": False,
                 "error": {
                     "kind": "argument",
-                    "message": "Only https://archiveofourown.org/works/<id> URLs are allowed",
+                    "message": "Only https://archiveofourown.org/works/<id> or /series/<id> URLs are allowed",
                 },
             }
         )

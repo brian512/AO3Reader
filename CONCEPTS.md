@@ -16,12 +16,15 @@
 AO3 上的一个作品页，URL 形如 `https://archiveofourown.org/works/<id>`（可带 `/chapters/<cid>`，归一化为同一 `workId`）。本项目只读公开作品。
 
 ### 作品引用（Work Ref）
-`src/url.js` 解析出的 `{ workId, sourceUrl, canonicalUrl }`：
+`src/url.js` `parseAo3Target` / `parseWorkRef` 解析出的 `{ type:'work', workId, sourceUrl, canonicalUrl }`：
 - `sourceUrl`：`https://archiveofourown.org/works/<id>`，用于展示/下载链接；
-- `canonicalUrl`：附加 `?view_full_work=true&view_adult=true`，用于抓取全部章节并跳过成人内容确认页。
+- `canonicalUrl`：附加 `?view_full_work=true&view_adult=true`，用于一次抓取全部章节（多章节连载全文）并跳过成人内容确认页。
+
+### 系列（Series）
+AO3 上按顺序组织多个作品的集合，URL 形如 `https://archiveofourown.org/series/<id>`。`parseAo3Target` 返回 `{ type:'series', seriesId, sourceUrl, canonicalUrl }`（canonicalUrl 带 `?view_adult=true`）。系列作品放在同一个 work 列表里由 DOM 顺序决定前后，**顺序即 `workIds` 顺序**；系列页可能分页（`?page=N`），同步时按 `next` 链接顺序抓取所有列表页并去重。
 
 ### 范围边界（Scope Boundary）
-只接受 `archiveofourown.org` / `www.archiveofourown.org` 的 `/works/<id>` 单篇作品链接。搜索 `/works/search`、标签列表、书签、`/downloads/`、其他域名一律拒绝（`INVALID_URL`，退出码 2）。不做批量、不让工具登录、不绕过 restricted 限制。参见 [`README.md` 安全 FAQ](./README.md#安全-faq)。
+只接受 `archiveofourown.org` / `www.archiveofourown.org` 的 `/works/<id>` 单篇作品链接与 `/series/<id>` 系列链接（系列页只跟随其自身分页以取有序作品列表）。搜索 `/works/search`、标签列表、书签、`/downloads/`、其他域名一律拒绝（`INVALID_URL`，退出码 2）。不做站内搜索、批量/队列、不做 `/downloads/`、不让工具登录、不绕过 restricted 限制。参见 [`README.md` 安全 FAQ](./README.md#安全-faq)。
 
 ### 章节（Chapter）
 作品正文的组成单元。一个 work 可有多章；`view_full_work=true` 返回全部章节。本项目把每章标题转换为 `## <章节标题>`，正文按顺序拼接。
@@ -29,10 +32,17 @@ AO3 上的一个作品页，URL 形如 `https://archiveofourown.org/works/<id>`�
 ## 内容缓存
 
 ### 内容缓存 / 缓存目录（Data Dir）
-本地目录，默认 `~/.ao3reader`（可用 `AO3R_DATA_DIR` 覆盖）。里面有两类东西：
-- `works/<workId>/meta.json`：元数据与抓取来源；
-- `works/<workId>/content.md`：正文 Markdown；
+本地目录，默认 `~/.ao3reader`（可用 `AO3R_DATA_DIR` 覆盖）。内容包括：
+- `works/<workId>/meta.json`：作品元数据与抓取来源；
+- `works/<workId>/content.md`：作品正文 Markdown；
+- `series/<seriesId>/meta.json`：系列元数据、`workIds`（按系列顺序）、`works` 摘要、`pageCount`、抓取来源；
 - `state.json` / `fetch.lock`：限频状态，不属于内容缓存。
+
+### 系列同步（Series Sync）
+`service.ensureSeries`：先逐页抓取系列页（含分页，每页单独走限频槽位），解析出有序 `workIds`，再按顺序逐篇调用作品抓取流程（`ensureWorkByRef`，已缓存且非 `refresh` 的作品直接跳过，每个真实请求都独立等待 6s 槽位）。全部作品成功后才写入 `series/<id>/meta.json`；中途失败保留已抓作品，重试可续。`--refresh` 会重新抓系列页并刷新全部作品（仍受限频与冷却约束）。
+
+### 书架聚合（Series Grouping）
+WebUI `/api/works` 同时返回 `works` 与 `series`；属于已缓存系列的 works 在书架中只显示在系列分组下（系列卡片 + 按顺序的子作品按钮），不再单独平铺。点击系列卡片打开系列聚合阅读页（按 `workIds` 顺序渲染全部作品与下载入口）；点击子作品打开单篇阅读页。CLI `list` 同样按系列分组显示。
 
 ### 正文（content.md）
 所有章节的正文文本 Markdown，含 `## 章节标题`、列表/引用/链接/表格等基本结构，以及作品级 `## End Notes`（若存在）。**不包含**作品标题 H1、摘要、作者 start notes、标签/统计（这些在 `meta.json`）；WebUI 复制/下载会在前面补 `# 标题`。
@@ -51,6 +61,9 @@ AO3 上的一个作品页，URL 形如 `https://archiveofourown.org/works/<id>`�
 
 ### 导出 TXT（TXT Export）
 由 `src/exporter.js` 从缓存作品生成的一个完整纯文本文件：元数据头（《标题》/作者/原作/分级/预警/分类/配对/角色/标签/语言/字数/章节/日期/原文链接）+【简介】+【作者注释】+ 全部分章正文（`content.md` 经 `markdownToPlainText` 去除 `##` 标题标记、`**`/`*`/`~~` 强调、Markdown 链接/图片/表格围栏与分隔行）。文件名由 `safeFilename` 生成（清洗非法字符、Windows 保留名并截断 80 字符）。导出只读本地缓存，不触发网络请求；WebUI 通过 `GET /api/works/:id/export?format=txt` 下载，CLI 通过 `ao3r export`。
+
+### 导出系列（Series Export）
+`exportSeries(series, works, 'txt'|'md')`：系列元数据头（《系列标题》/作者/作品数/总字数/起止日期/原文链接 +【系列简介】【系列注释】），然后严格按 `workIds`（即 `series` 顺序）将每篇作品的完整 `workToTxt` 用 `【第 i / N 篇】` 分隔合并成一个 `.txt`；WebUI 通过 `GET /api/series/:id/export?format=txt` 下载，CLI 通过 `ao3r export <series-url>`。单篇导出仍是 `导出 TXT`。
 
 ## 抓取与限频
 
@@ -95,3 +108,4 @@ AO3 通过 Cloudflare 对部分网络/客户端返回 403 HTML 挑战页（标�
 - **「read」**：`ao3r read` 的语义是「确保作品在本地缓存中并返回」——可能命中缓存，不一定发生网络请求；要强制请求用 `--refresh`。
 - **「stealthy / http」**：是 Scrapling 的两个 fetcher 模式名称，不是旧版 OpenCLI/http2 实现；OpenCLI 集成已按用户要求移除。
 - **「限频」vs「冷却」**：限频是最小间隔 + 单并发 + 关闭内置重试；冷却是 429/403 后的一段时间直接拒绝请求。两者都由 `RateLimiter` 管理但触发条件不同。
+- **「连载」vs「系列」**：连载指单个多章节作品（`/works/<id>`，一个 `workId`，`view_full_work=true` 一次取全部章节）；系列指多个独立作品按顺序组成的集合（`/series/<id>`，多个 `workIds`，可聚合在书架并合并导出）。系列页的分页（`?page=N`）与作品页分页是两回事，当前作品通过 `view_full_work=true` 取全文。

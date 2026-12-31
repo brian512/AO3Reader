@@ -108,6 +108,78 @@ test('CLI serves cached works as JSON/Markdown without network', async (t) => {
   const missingExportIo = makeIo(env);
   assert.equal(await runCli(['export', '999999', '--json'], missingExportIo), 5);
   assert.equal(JSON.parse(missingExportIo.err()).error.code, 'NOT_FOUND');
+
+  await cache.save(
+    {
+      workId: '222222',
+      title: 'Second Story',
+      authors: ['two'],
+      words: 20,
+      chaptersText: '1',
+      url: 'https://archiveofourown.org/works/222222',
+      fetchedAt: '2026-01-02T00:00:00.000Z',
+      fetchedVia: 'http',
+      fallback: false,
+    },
+    '## Chapter 1\n\nSecond body.\n',
+  );
+  await cache.saveSeries({
+    seriesId: '9001',
+    title: 'Test Series',
+    creators: ['someone'],
+    summary: 'Series summary.',
+    notes: '',
+    begun: '2024-01-01',
+    updated: '2024-06-01',
+    url: 'https://archiveofourown.org/series/9001',
+    workIds: ['123456', '222222'],
+    works: [
+      { workId: '123456', title: 'Cached Story', authors: ['someone'] },
+      { workId: '222222', title: 'Second Story', authors: ['two'] },
+    ],
+    fetchedAt: '2026-01-02T00:00:00.000Z',
+    fetchedVia: 'http',
+    fallback: false,
+  });
+  const seriesUrl = 'https://archiveofourown.org/series/9001';
+
+  const listSeriesIo = makeIo(env);
+  assert.equal(await runCli(['list', '--json'], listSeriesIo), 0);
+  const listSeriesOut = JSON.parse(listSeriesIo.out());
+  assert.equal(listSeriesOut.seriesCount, 1);
+  assert.equal(listSeriesOut.series[0].seriesId, '9001');
+
+  const showSeriesIo = makeIo(env);
+  assert.equal(await runCli(['show', seriesUrl, '--json'], showSeriesIo), 0);
+  assert.equal(JSON.parse(showSeriesIo.out()).series.title, 'Test Series');
+
+  const readSeriesIo = makeIo(env);
+  assert.equal(await runCli(['read', seriesUrl, '--json'], readSeriesIo), 0);
+  const readSeriesOut = JSON.parse(readSeriesIo.out());
+  assert.equal(readSeriesOut.type, 'series');
+  assert.equal(readSeriesOut.fromCache, true);
+  assert.equal(readSeriesOut.works.length, 2);
+
+  const seriesExportIo = makeIo(env);
+  const seriesPath = path.join(dir, 'out', 'series.txt');
+  assert.equal(
+    await runCli(['export', seriesUrl, '-o', seriesPath, '--json'], seriesExportIo),
+    0,
+  );
+  const seriesExportOut = JSON.parse(seriesExportIo.out());
+  assert.equal(seriesExportOut.kind, 'series');
+  assert.equal(seriesExportOut.workCount, 2);
+  assert.equal(seriesExportOut.filename, 'Test Series.txt');
+  const seriesTxt = await fs.readFile(seriesPath, 'utf8');
+  assert.match(seriesTxt, /^《Test Series》\n作者：someone\n作品数：2/);
+  assert.match(seriesTxt, /【第 1 \/ 2 篇】[\s\S]*《Cached Story》[\s\S]*Hello from cache\./);
+  assert.match(seriesTxt, /【第 2 \/ 2 篇】[\s\S]*《Second Story》[\s\S]*Second body\./);
+  assert.ok(seriesTxt.indexOf('Cached Story') < seriesTxt.indexOf('Second Story'));
+
+  const catSeriesIo = makeIo(env);
+  assert.equal(await runCli(['cat', seriesUrl], catSeriesIo), 0);
+  assert.match(catSeriesIo.out(), /^# 系列：Test Series/);
+  assert.ok(catSeriesIo.out().indexOf('# Cached Story') < catSeriesIo.out().indexOf('# Second Story'));
 });
 
 test('CLI returns typed JSON errors and stable exit codes', async (t) => {

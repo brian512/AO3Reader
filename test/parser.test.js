@@ -3,10 +3,11 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { parseWorkHtml, parseHtml, findAll, hasClass, decodeEntities } from '../src/parser.js';
+import { parseWorkHtml, parseSeriesHtml, parseHtml, findAll, hasClass, decodeEntities } from '../src/parser.js';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const fixture = fs.readFileSync(path.join(here, 'fixtures', 'work.html'), 'utf8');
+const seriesFixture = fs.readFileSync(path.join(here, 'fixtures', 'series.html'), 'utf8');
 
 test('parseHtml builds a tolerant tree and decodes entities', () => {
   const dom = parseHtml('<div class="a"><p>One &amp; two<br>three</p><img src="x.png"><p>unclosed</div>');
@@ -73,6 +74,53 @@ test('single chapter fallback still extracts body', () => {
 
   const withModule = `<div id="workskin"><div class="preface group"><h2 class="title heading">Solo</h2><h3 class="byline heading"><a rel="author">anon</a></h3></div><div class="userstuff module" role="article"><h3 class="landmark heading">Chapter Text</h3><p>Module text.</p></div></div>`;
   assert.equal(parseWorkHtml(withModule, { workId: '10' }).contentMarkdown.trim(), '## Chapter 1\n\nModule text.');
+});
+
+test('parses series metadata, ordered works and pagination link', () => {
+  const result = parseSeriesHtml(seriesFixture, {
+    seriesId: '9001',
+    pageUrl: 'https://archiveofourown.org/series/9001?view_adult=true',
+  });
+  assert.equal(result.meta.title, 'Test Series');
+  assert.deepEqual(result.meta.creators, ['test_creator']);
+  assert.equal(result.meta.begun, '2024-01-01');
+  assert.equal(result.meta.updated, '2024-06-01');
+  assert.equal(result.meta.summary, 'Series description text.');
+  assert.equal(result.meta.notes, 'Series notes text.');
+  assert.equal(result.meta.stats.words, 3000);
+  assert.equal(result.meta.stats.works, 2);
+  assert.equal(result.meta.stats.complete, false);
+  assert.equal(result.meta.stats.bookmarks, 5);
+  assert.deepEqual(
+    result.works.map((work) => work.workId),
+    ['111', '222'],
+  );
+  assert.equal(result.works[0].title, 'First Story');
+  assert.deepEqual(result.works[0].authors, ['one']);
+  assert.deepEqual(result.works[0].fandoms, ['Harbor Lights']);
+  assert.equal(result.works[1].title, 'Second Story');
+  assert.deepEqual(result.works[1].authors, ['two', 'three']);
+  assert.equal(result.nextPageUrl, 'https://archiveofourown.org/series/9001?page=2');
+
+  const page2 = `<div id="main"><h2 class="heading">Test Series</h2><dl class="series meta group"><dt>Creator:</dt><dd><a rel="author">test_creator</a></dd></dl><ul class="series work index group"><li id="work_333" class="work blurb"><div class="header module"><h4 class="heading"><a href="/works/333">Third Story</a> by <a rel="author">four</a></h4></div></li></ul></div>`;
+  const second = parseSeriesHtml(page2, {
+    seriesId: '9001',
+    pageUrl: 'https://archiveofourown.org/series/9001?page=2',
+  });
+  assert.deepEqual(second.works.map((work) => work.workId), ['333']);
+  assert.equal(second.works[0].title, 'Third Story');
+  assert.equal(second.nextPageUrl, null);
+});
+
+test('series parser classifies error pages', () => {
+  assert.throws(
+    () => parseSeriesHtml('<html><body><div id="main"><p>Page Not Found</p></div></body></html>', { seriesId: '1' }),
+    (error) => error.code === 'NOT_FOUND',
+  );
+  assert.throws(
+    () => parseSeriesHtml('<html><body><div id="main"><p>Retry later, systems think you may be a robot</p></div></body></html>', { seriesId: '1' }),
+    (error) => error.code === 'RATE_LIMITED',
+  );
 });
 
 test('classifies restricted, missing, adult and rate-limited pages', () => {

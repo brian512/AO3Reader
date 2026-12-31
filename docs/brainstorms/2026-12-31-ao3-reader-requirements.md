@@ -42,11 +42,12 @@ audience: ai-agent + maintainer
 - 初版抓取曾评估并采用 OpenCLI 浏览器桥接（`opencli browser`）与 Node HTTP/2 直连，解决了 adapter surface `Navigation rejected.` 与 HTTP/1.1 挂起超时问题；解析器补充单章作品 `#chapters > div.userstuff` 回退。
 - **再次按用户要求改为 Scrapling 实现抓取**：移除 OpenCLI 适配器与 Node HTTP/2 通道，改为 Python 桥接 `scripts/scrapling_fetch.py` 调用 Scrapling 0.5.4（项目 `.venv`）。主通道 `stealthy` = `StealthyFetcher.fetch`（真实 Chrome + `solve_cloudflare=True`，解决 AO3 的 Cloudflare 托管挑战 "Shields are up!" 403 / `cf_chl_opt`）；备选 `http` = `Fetcher.get`（curl_cffi TLS 伪装，挑战下返回 403）。Scrapling 自带 `retries` 在桥接中固定为 1，限频仍由 AO3Reader RateLimiter 唯一控制。详见 `docs/solutions/integration-issues/scrapling-ao3-fetch.md` 与 `docs/ARCHITECTURE.md`。
 - **服务启动环境检查 + 自动安装 + macOS/Windows 兼容**：`ao3r serve` 启动前检查 Node/Python/Scrapling/浏览器，缺 Scrapling 时自动运行跨平台 Node 安装器 `scripts/setup-scrapling.js`（Windows `.venv\Scripts\python.exe` / `py -3`，macOS/Linux `.venv/bin/python` / `python3`），失败或缺浏览器时打印修复建议（`AO3R_AUTO_INSTALL=0` 可关闭自动安装）；WebUI 仍启动，缓存可读。
+- **支持连载/系列/分页与书架聚合**（用户追加需求）：范围从仅 `/works/<id>` 扩展到同时支持 `/series/<id>`。系列页支持分页（`.pagination`/`next` 或 `?page=N`）；按系列 DOM 顺序取全部作品，逐请求过 6 秒限频槽位（无并发）同步；WebUI 书架将系列聚合成系列分组与聚合阅读页；导出时按系列顺序合并为一个完整 TXT/MD。仍不做站内搜索、标签列表、书签、下载接口或登录；单作品多章节连载通过 `view_full_work=true` 一次取全部章节。
 
 ## 范围边界（非目标）
 
-- 只接受 `/works/<id>` 单篇作品链接（含 `/chapters/<cid>` 归一到同一作品）；`?view_full_work=true&view_adult=true` 抓全文。
-- 不做站内搜索、标签/作品列表翻页、批量/队列抓取、`/downloads/`、EPUB 导出、订阅轮询。
+- 只接受 `/works/<id>` 单篇作品链接（含 `/chapters/<cid>` 归一到同一作品；`?view_full_work=true&view_adult=true` 抓全文）与 `/series/<id>` 系列链接（含系列页自身分页）。
+- 不做站内搜索、标签/作品列表翻页（系列页除外）、批量/队列抓取、`/downloads/`、EPUB 导出、订阅轮询。
 - 不替用户登录、不保存账号、不绕过 restricted；restricted 返回 `LOGIN_REQUIRED`。
 - 不公开分发缓存内容或抓取程序；缓存默认在 `~/.ao3reader`，不出仓库。
 

@@ -4,8 +4,12 @@ const $ = (id) => document.getElementById(id);
 
 const state = {
   works: [],
+  series: [],
   selectedId: null,
+  selectedSeriesId: null,
   current: null,
+  currentSeries: null,
+  seriesWorks: [],
   busy: false,
   rate: {
     minIntervalMs: 6000,
@@ -163,37 +167,103 @@ function showError(error) {
   }
 }
 
+function makeWorkCard(work) {
+  const li = document.createElement('li');
+  const button = document.createElement('button');
+  button.type = 'button';
+  button.className = `work-card${work.workId === state.selectedId ? ' is-active' : ''}`;
+  button.dataset.id = work.workId;
+
+  const bits = [];
+  if (work.words != null) bits.push(`${Number(work.words).toLocaleString('zh-CN')} words`);
+  if (work.chaptersText) bits.push(`${work.chaptersText} 章`);
+  if (work.fetchedAt) bits.push(formatDate(work.fetchedAt));
+
+  const meta = el('div', 'work-card-meta');
+  for (const bit of bits) meta.append(el('span', '', bit));
+
+  button.append(
+    el('div', 'work-card-title', work.title || 'Untitled'),
+    el('div', 'work-card-author', formatAuthors(work.authors)),
+    meta,
+  );
+  button.addEventListener('click', () => {
+    selectWork(work.workId);
+  });
+  li.append(button);
+  return li;
+}
+
 function renderLibrary() {
   $('library-count').textContent = String(state.works.length);
   const list = $('library-list');
   list.replaceChildren();
-  $('library-empty').hidden = state.works.length > 0;
+  $('library-empty').hidden = state.works.length > 0 || state.series.length > 0;
 
-  for (const work of state.works) {
+  const workMap = new Map(state.works.map((work) => [work.workId, work]));
+  const groupedWorkIds = new Set();
+
+  for (const series of state.series) {
+    const workIds = Array.isArray(series.workIds) ? series.workIds : [];
     const li = document.createElement('li');
-    const button = document.createElement('button');
-    button.type = 'button';
-    button.className = `work-card${work.workId === state.selectedId ? ' is-active' : ''}`;
-    button.dataset.id = work.workId;
+    li.className = 'series-group';
 
-    const bits = [];
-    if (work.words != null) bits.push(`${Number(work.words).toLocaleString('zh-CN')} words`);
-    if (work.chaptersText) bits.push(`${work.chaptersText} 章`);
-    if (work.fetchedAt) bits.push(formatDate(work.fetchedAt));
+    const card = document.createElement('button');
+    card.type = 'button';
+    card.className = `series-card${series.seriesId === state.selectedSeriesId ? ' is-active' : ''}`;
+    card.dataset.seriesId = series.seriesId;
 
     const meta = el('div', 'work-card-meta');
-    for (const bit of bits) meta.append(el('span', '', bit));
+    meta.append(el('span', '', `${workIds.length} 篇`));
+    const totalWords = workIds.reduce(
+      (sum, id) => sum + (Number(workMap.get(id)?.words) || 0),
+      0,
+    );
+    if (totalWords > 0) {
+      meta.append(el('span', '', `${totalWords.toLocaleString('zh-CN')} words`));
+    }
+    const updated = series.updated || series.begun;
+    if (updated) meta.append(el('span', '', formatDate(updated)));
 
-    button.append(
-      el('div', 'work-card-title', work.title || 'Untitled'),
-      el('div', 'work-card-author', formatAuthors(work.authors)),
+    card.append(
+      el('span', 'series-badge', '系列'),
+      el('div', 'series-card-title', series.title || 'Untitled Series'),
+      el('div', 'work-card-author', formatAuthors(series.creators)),
       meta,
     );
-    button.addEventListener('click', () => {
-      selectWork(work.workId);
+    card.addEventListener('click', () => {
+      selectSeries(series.seriesId);
     });
-    li.append(button);
+    li.append(card);
+
+    const children = document.createElement('ol');
+    children.className = 'series-children';
+    workIds.forEach((workId, index) => {
+      groupedWorkIds.add(workId);
+      const work = workMap.get(workId);
+      const childLi = document.createElement('li');
+      const childBtn = document.createElement('button');
+      childBtn.type = 'button';
+      childBtn.className = `work-card work-card-child${workId === state.selectedId ? ' is-active' : ''}`;
+      childBtn.dataset.id = workId;
+      childBtn.append(
+        el('span', 'series-child-index', `${index + 1}.`),
+        el('span', 'work-card-title', work?.title || `Work ${workId}`),
+      );
+      childBtn.addEventListener('click', (event) => {
+        event.stopPropagation();
+        selectWork(workId);
+      });
+      childLi.append(childBtn);
+      children.append(childLi);
+    });
+    li.append(children);
     list.append(li);
+  }
+
+  for (const work of state.works) {
+    if (groupedWorkIds.has(work.workId)) continue;
+    list.append(makeWorkCard(work));
   }
 }
 
@@ -224,6 +294,7 @@ function renderReader() {
   if (!work) return;
   $('reader-empty').hidden = true;
   $('reader-loading').hidden = true;
+  $('reader-series').hidden = true;
   $('reader-article').hidden = false;
 
   $('work-id').textContent = `Work #${work.workId}`;
@@ -281,8 +352,129 @@ function renderReader() {
   for (const piece of pieces) footer.append(el('span', '', piece));
 }
 
+function renderSeriesWork(work, index, total) {
+  const section = el('section', 'series-work');
+  const header = el('header', 'series-work-header');
+  const origin = el('div', 'work-origin');
+  origin.append(el('span', 'series-part-badge', `第 ${index + 1} / ${total} 篇`));
+  header.append(origin);
+
+  const title = el('h2', 'series-work-title', work.title || 'Untitled');
+  const byline = el('p', 'byline', formatAuthors(work.authors));
+  header.append(title, byline);
+
+  const chips = el('div', 'chips');
+  for (const fandom of work.fandoms || []) addChip(chips, fandom, 'is-fandom');
+  addChip(chips, work.rating, '');
+  for (const warning of work.warnings || []) addChip(chips, warning, 'is-warning');
+  header.append(chips);
+
+  const actions = el('div', 'work-actions');
+  const download = el('a', 'ghost-btn', '下载本篇 .txt');
+  download.href = `/api/works/${encodeURIComponent(work.workId)}/export?format=txt`;
+  download.setAttribute('download', '');
+  const open = el('button', 'ghost-btn', '单独阅读');
+  open.type = 'button';
+  open.addEventListener('click', () => selectWork(work.workId));
+  actions.append(download, open);
+  header.append(actions);
+  section.append(header);
+
+  if (work.summary) {
+    const summary = el('div', 'summary');
+    summary.append(
+      el('span', 'summary-label', 'Summary'),
+      document.createTextNode(work.summary),
+    );
+    section.append(summary);
+  }
+
+  const meta = el('div', 'work-footer');
+  const pieces = [];
+  if (work.words != null) pieces.push(`${Number(work.words).toLocaleString('zh-CN')} words`);
+  if (work.chaptersText) pieces.push(`${work.chaptersText} 章`);
+  if (work.published) pieces.push(`发布 ${work.published}`);
+  if (work.updated) pieces.push(`更新 ${work.updated}`);
+  for (const piece of pieces) meta.append(el('span', '', piece));
+  section.append(meta);
+
+  const prose = el('div', 'prose');
+  prose.innerHTML = renderMarkdown(work.content || '');
+  section.append(prose);
+  return section;
+}
+
+function renderSeries() {
+  const series = state.currentSeries;
+  if (!series) return;
+  const works = state.seriesWorks;
+  $('reader-empty').hidden = true;
+  $('reader-loading').hidden = true;
+  $('reader-article').hidden = true;
+  $('reader-series').hidden = false;
+
+  $('series-id').textContent = `Series #${series.seriesId}`;
+  $('series-saved').textContent = `本地同步于 ${formatDateTime(series.fetchedAt)}`;
+  $('series-title').textContent = series.title || 'Untitled Series';
+  $('series-creators').textContent = formatAuthors(series.creators);
+
+  const chips = $('series-chips');
+  chips.replaceChildren();
+  addChip(chips, `系列 · ${works.length} 篇`, 'is-fandom');
+  const totalWords = works.reduce((sum, work) => sum + (Number(work.words) || 0), 0);
+  if (totalWords > 0) addChip(chips, `${totalWords.toLocaleString('zh-CN')} words`, '');
+  if (series.stats?.complete === true) addChip(chips, 'Complete', '');
+  else if (series.stats?.complete === false) addChip(chips, 'WIP', 'is-warning');
+
+  const summary = $('series-summary');
+  if (series.summary) {
+    summary.replaceChildren(
+      el('span', 'summary-label', 'Series Description'),
+      document.createTextNode(series.summary),
+    );
+    summary.hidden = false;
+  } else {
+    summary.hidden = true;
+    summary.replaceChildren();
+  }
+
+  const notes = $('series-notes');
+  if (series.notes) {
+    notes.replaceChildren(
+      el('span', 'notes-label', 'Series Notes'),
+      document.createTextNode(series.notes),
+    );
+    notes.hidden = false;
+  } else {
+    notes.hidden = true;
+    notes.replaceChildren();
+  }
+
+  $('series-download-txt-btn').href = `/api/series/${encodeURIComponent(series.seriesId)}/export?format=txt`;
+  $('series-download-md-btn').href = `/api/series/${encodeURIComponent(series.seriesId)}/export?format=md`;
+  $('series-ao3-link').href = series.url || `https://archiveofourown.org/series/${series.seriesId}`;
+
+  const meta = $('series-meta');
+  meta.replaceChildren();
+  const pieces = [];
+  if (series.begun) pieces.push(`系列开始 ${series.begun}`);
+  if (series.updated) pieces.push(`最后更新 ${series.updated}`);
+  pieces.push(`通道 ${series.fetchedVia || '未知'}${series.fallback ? '（备选）' : ''}`);
+  pieces.push(`作品 ${works.length} 篇`);
+  for (const piece of pieces) meta.append(el('span', '', piece));
+
+  const container = $('series-content');
+  container.replaceChildren();
+  works.forEach((work, index) => {
+    container.append(renderSeriesWork(work, index, works.length));
+  });
+}
+
 async function selectWork(workId, options = {}) {
   state.selectedId = workId;
+  state.selectedSeriesId = null;
+  state.currentSeries = null;
+  state.seriesWorks = [];
   if (options.updateHash !== false) {
     history.replaceState(null, '', `#${workId}`);
   }
@@ -290,6 +482,7 @@ async function selectWork(workId, options = {}) {
   $('reader-loading').hidden = false;
   $('reader-empty').hidden = true;
   $('reader-article').hidden = true;
+  $('reader-series').hidden = true;
   try {
     const data = await api(`/api/works/${encodeURIComponent(workId)}`);
     state.current = data.work;
@@ -305,12 +498,45 @@ async function selectWork(workId, options = {}) {
   }
 }
 
+async function selectSeries(seriesId, options = {}) {
+  state.selectedSeriesId = seriesId;
+  state.selectedId = null;
+  state.current = null;
+  if (options.updateHash !== false) {
+    history.replaceState(null, '', `#series-${seriesId}`);
+  }
+  renderLibrary();
+  $('reader-loading').hidden = false;
+  $('reader-empty').hidden = true;
+  $('reader-article').hidden = true;
+  $('reader-series').hidden = true;
+  try {
+    const data = await api(`/api/series/${encodeURIComponent(seriesId)}`);
+    state.currentSeries = data.series;
+    state.seriesWorks = data.works || [];
+    renderSeries();
+  } catch (error) {
+    $('reader-loading').hidden = true;
+    $('reader-empty').hidden = false;
+    showError(error);
+  }
+}
+
 async function loadWorks() {
   const data = await api('/api/works');
   state.works = data.works || [];
+  state.series = data.series || [];
   if (state.selectedId && !state.works.some((work) => work.workId === state.selectedId)) {
     state.selectedId = null;
     state.current = null;
+  }
+  if (
+    state.selectedSeriesId &&
+    !state.series.some((series) => series.seriesId === state.selectedSeriesId)
+  ) {
+    state.selectedSeriesId = null;
+    state.currentSeries = null;
+    state.seriesWorks = [];
   }
   renderLibrary();
 }
@@ -372,6 +598,11 @@ function downloadCurrent() {
   toast('已下载 Markdown');
 }
 
+function showErrorAfterStatus(error) {
+  // loadStatus may have refreshed the pill; keep the detailed error visible.
+  showError(error);
+}
+
 async function refreshCurrent() {
   if (!state.current || state.busy) return;
   const work = state.current;
@@ -399,9 +630,36 @@ async function refreshCurrent() {
   }
 }
 
-function showErrorAfterStatus(error) {
-  // loadStatus may have refreshed the pill; keep the detailed error visible.
-  showError(error);
+async function refreshSeries() {
+  if (!state.currentSeries || state.busy) return;
+  const series = state.currentSeries;
+  const button = $('series-refresh-btn');
+  clearError();
+  setBusy(true, button, '同步中…');
+  try {
+    const data = await api('/api/works', {
+      method: 'POST',
+      body: JSON.stringify({
+        url: series.url || `https://archiveofourown.org/series/${series.seriesId}`,
+        refresh: true,
+      }),
+    });
+    state.currentSeries = data.series;
+    state.seriesWorks = data.works || [];
+    state.selectedSeriesId = data.series.seriesId;
+    state.selectedId = null;
+    renderSeries();
+    await loadWorks();
+    renderSeries();
+    await loadStatus();
+    toast(`已同步系列并保存（${data.works.length} 篇 · 通道：${data.fetchedVia}${data.fallback ? ' · 自动降级' : ''}）`);
+  } catch (error) {
+    showError(error);
+    await loadStatus();
+    showErrorAfterStatus(error);
+  } finally {
+    setBusy(false, button);
+  }
 }
 
 async function handleSubmit(event) {
@@ -419,17 +677,37 @@ async function handleSubmit(event) {
       body: JSON.stringify({ url }),
     });
     input.value = '';
-    state.current = data.work;
-    state.selectedId = data.work.workId;
-    history.replaceState(null, '', `#${data.work.workId}`);
-    await loadWorks();
-    renderReader();
-    await loadStatus();
-    toast(
-      data.fromCache
-        ? '已从本地缓存打开'
-        : `已保存（通道：${data.fetchedVia}${data.fallback ? ' · 自动降级到 HTTP' : ''}）`,
-    );
+    if (data.type === 'series') {
+      state.currentSeries = data.series;
+      state.seriesWorks = data.works || [];
+      state.selectedSeriesId = data.series.seriesId;
+      state.selectedId = null;
+      state.current = null;
+      history.replaceState(null, '', `#series-${data.series.seriesId}`);
+      await loadWorks();
+      renderSeries();
+      await loadStatus();
+      toast(
+        data.fromCache
+          ? '已从本地缓存打开系列'
+          : `已保存系列（${data.works.length} 篇 · 通道：${data.fetchedVia}${data.fallback ? ' · 自动降级到 HTTP' : ''}）`,
+      );
+    } else {
+      state.current = data.work;
+      state.selectedId = data.work.workId;
+      state.selectedSeriesId = null;
+      state.currentSeries = null;
+      state.seriesWorks = [];
+      history.replaceState(null, '', `#${data.work.workId}`);
+      await loadWorks();
+      renderReader();
+      await loadStatus();
+      toast(
+        data.fromCache
+          ? '已从本地缓存打开'
+          : `已保存（通道：${data.fetchedVia}${data.fallback ? ' · 自动降级到 HTTP' : ''}）`,
+      );
+    }
   } catch (error) {
     showError(error);
     await loadStatus();
@@ -444,9 +722,19 @@ function bindEvents() {
   $('copy-btn').addEventListener('click', copyCurrent);
   $('download-btn').addEventListener('click', downloadCurrent);
   $('refresh-btn').addEventListener('click', refreshCurrent);
+  $('series-refresh-btn').addEventListener('click', refreshSeries);
   window.addEventListener('hashchange', () => {
-    const id = location.hash.replace(/^#/, '');
-    if (/^\d+$/.test(id) && id !== state.selectedId) selectWork(id, { updateHash: false });
+    const hash = location.hash.replace(/^#/, '');
+    const seriesMatch = hash.match(/^series-(\d+)$/);
+    if (seriesMatch) {
+      if (seriesMatch[1] !== state.selectedSeriesId) {
+        selectSeries(seriesMatch[1], { updateHash: false });
+      }
+      return;
+    }
+    if (/^\d+$/.test(hash) && hash !== state.selectedId) {
+      selectWork(hash, { updateHash: false });
+    }
   });
 }
 
@@ -454,12 +742,21 @@ async function init() {
   bindEvents();
   await loadStatus();
   try {
-    const data = await api('/api/works');
-    state.works = data.works || [];
-    renderLibrary();
+    await loadWorks();
     const hashId = location.hash.replace(/^#/, '');
-    if (/^\d+$/.test(hashId) && state.works.some((work) => work.workId === hashId)) {
+    const seriesMatch = hashId.match(/^series-(\d+)$/);
+    if (
+      seriesMatch &&
+      state.series.some((series) => series.seriesId === seriesMatch[1])
+    ) {
+      await selectSeries(seriesMatch[1], { updateHash: false });
+    } else if (
+      /^\d+$/.test(hashId) &&
+      state.works.some((work) => work.workId === hashId)
+    ) {
       await selectWork(hashId, { updateHash: false });
+    } else if (state.series.length) {
+      await selectSeries(state.series[0].seriesId);
     } else if (state.works.length) {
       await selectWork(state.works[0].workId);
     }
