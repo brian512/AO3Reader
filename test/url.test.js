@@ -19,6 +19,27 @@ test('accepts numeric ids, work paths and work/chapter URLs', () => {
   );
 });
 
+test('normalizes full-work and chapter URLs to the same full-work cache key', () => {
+  const forms = [
+    'https://archiveofourown.org/works/23092108?view_full_work=true',
+    'https://archiveofourown.org/works/23092108/chapters/55244812',
+    'https://archiveofourown.org/works/23092108/chapters/55244812?view_full_work=true',
+    'https://archiveofourown.org/works/23092108',
+    '23092108',
+  ];
+  for (const input of forms) {
+    const ref = parseWorkRef(input);
+    assert.equal(ref.type, 'work');
+    assert.equal(ref.workId, '23092108');
+    assert.equal(ref.sourceUrl, 'https://archiveofourown.org/works/23092108');
+    assert.equal(
+      ref.canonicalUrl,
+      'https://archiveofourown.org/works/23092108?view_full_work=true&view_adult=true',
+      input,
+    );
+  }
+});
+
 test('rejects search, tag lists, downloads and other sites', () => {
   const bad = [
     '',

@@ -33,7 +33,7 @@ audience: ai-agent
 - [x] `src/service.js`：缓存命中不触碰限频器；锁内复查；auto 降级仅对 `OPENCLI_UNAVAILABLE/OPENCLI_FAILED` 且重新 `waitForSlot`；429/403/解析错误不降级。
 - [x] `src/cli.js` + `bin/ao3r.js`：命令、格式、错误输出、退出码、`serve`/`setup`。
 - [x] `src/server.js` + `public/{index.html,style.css,app.js,markdown.js,favicon.svg}`：WebUI 与 API。
-- [x] 测试：12 个测试文件共 55 项，全部通过（`node --test`，当前机器 Node v24.18.1 + Python 3.11 / Scrapling 0.5.4）。
+- [x] 测试：12 个测试文件共 57 项，全部通过（`node --test`，当前机器 Node v24.18.1 + Python 3.11 / Scrapling 0.5.4）。
 - [x] `npm run setup` 安装适配器到 `~/.opencli/clis/ao3/page.js`；`opencli validate ao3` → PASS（1 command，0 errors / 0 warnings）。
 - [x] 真实低频验证：`AO3R_DATA_DIR=/tmp/ao3r-live node bin/ao3r.js read 62407186 --via http --format json` 成功（元数据 9 章 / 9965 words / 19384 字符正文），重复读取命中缓存不发请求；`status` 显示限频等待。
 - [x] UI 验证：本地 serve + headless Chrome 截图核对书架/阅读器/表格/状态胶囊，随后清理临时目录与截图。

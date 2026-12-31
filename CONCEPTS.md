@@ -13,7 +13,7 @@
 ## AO3 域
 
 ### 单篇公开作品（Work）
-AO3 上的一个作品页，URL 形如 `https://archiveofourown.org/works/<id>`（可带 `/chapters/<cid>`，归一化为同一 `workId`）。本项目只读公开作品。
+AO3 上的一个作品页，URL 形如 `https://archiveofourown.org/works/<id>`（可带 `?view_full_work=true` 全文参数或 `/chapters/<cid>` 单章路径，均归一化为同一 `workId` 并整篇缓存全部章节）。本项目只读公开作品。
 
 ### 作品引用（Work Ref）
 `src/url.js` `parseAo3Target` / `parseWorkRef` 解析出的 `{ type:'work', workId, sourceUrl, canonicalUrl }`：

@@ -36,7 +36,7 @@
           <button id="fetch-btn" type="submit">保存到书架</button>
         </form>
         <p class="fetch-hint">
-          支持单篇作品 <code>archiveofourown.org/works/&lt;id&gt;</code> 与系列 <code>archiveofourown.org/series/&lt;id&gt;</code>；
+          支持单篇作品 <code>works/&lt;id&gt;</code>（含 <code>?view_full_work=true</code> 与 <code>/chapters/&lt;cid&gt;</code> 链接，均整篇缓存）与系列 <code>series/&lt;id&gt;</code>；
           系列会按顺序同步全部作品并聚合在书架，导出时按顺序合并。已保存的内容直接命中本地缓存。
         </p>
         <div id="fetch-error" class="alert" role="alert" hidden></div>

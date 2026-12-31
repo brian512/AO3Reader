@@ -265,3 +265,32 @@ test('series sync fetches paginated series pages then works in order through rat
     await h.close();
   }
 });
+
+test('full-work and chapter URLs fetch the full work once and share one cache entry', async () => {
+  const h = await makeHarness();
+  try {
+    const first = await h.service.ensureWork(
+      'https://archiveofourown.org/works/23092108?view_full_work=true',
+    );
+    assert.equal(first.fromCache, false);
+    assert.equal(first.work.workId, '23092108');
+    assert.equal(first.work.chapterCount, 2);
+    assert.match(first.work.content, /## Chapter 1: The Dock/);
+    assert.match(first.work.content, /## Chapter 2\n/);
+    assert.equal(
+      h.calls[0].url,
+      'https://archiveofourown.org/works/23092108?view_full_work=true&view_adult=true',
+    );
+
+    const second = await h.service.ensureWork(
+      'https://archiveofourown.org/works/23092108/chapters/55244812',
+    );
+    assert.equal(second.fromCache, true);
+    assert.equal(second.work.chapterCount, 2);
+    assert.equal(second.work.content, first.work.content);
+    assert.equal(h.calls.length, 1);
+    assert.equal((await h.service.listWorks()).length, 1);
+  } finally {
+    await h.close();
+  }
+});

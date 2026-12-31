@@ -27,12 +27,12 @@ audience: ai-agent
 | 本地 WebUI（书架、阅读器、缓存/刷新、复制/下载 Markdown、下载完整 TXT、限频状态） | done | `src/server.js`、`public/`、`test/server.test.js`；已 headless 截图核对 |
 | 完整 TXT 导出（WebUI 下载 .txt + CLI `export`，元数据头/简介/注释/全章节，Windows 安全文件名） | done | `src/exporter.js`、`src/cli.js`、`src/server.js`、`test/exporter.test.js` |
 | 连载/系列/分页与书架聚合（`/series/<id>` 分页解析、按顺序逐篇限频同步、`series/<id>/meta.json`、WebUI 系列分组+聚合阅读、CLI/WebUI 按顺序合并导出 TXT/MD） | done | `src/url.js`、`src/parser.js` `parseSeriesHtml`、`src/cache.js`、`src/service.js` `ensureSeries`/`ensureTarget`、`src/exporter.js` `exportSeries`、`public/`、`test/fixtures/series.html` |
-| 测试套件（55 项，`node --test`） | done | `test/*.test.js`、`test/fixtures/work.html` / `series.html`（合成） |
+| 测试套件（57 项，`node --test`） | done | `test/*.test.js`、`test/fixtures/work.html` / `series.html`（合成） |
 | 文档规范（四份根文档 + ARCHITECTURE + brainstorm/plan/solution） | done | `AGENTS.md`、`README.md`、`ROADMAP.md`、`CONCEPTS.md`、`docs/` |
 
 ## 当前状态
 
-本地可用：Node CLI/WebUI + Python Scrapling 0.5.4（`.venv`）通过 55 项自动化测试；支持 WebUI「下载 .txt」与 CLI `export` 导出完整 TXT；支持 `/series/<id>` 系列分页解析与按顺序逐篇限频同步、书架聚合与系列合并导出；Scrapling `StealthyFetcher` + `solve_cloudflare=true` 已实机抓取作品 85531666 并解析成功（`--via stealthy`，未降级）。AO3 当前对出口 IP 返回 Cloudflare 托管挑战（403 "Shields are up!" / `cf_chl_opt`）；stealthy 通道可自动求解通过，Scrapling `http` 通道在挑战下返回 403 并进入冷却。OpenCLI 集成已移除。服务启动前自动做环境检查（Node/Python/Scrapling/Chrome），缺少 Scrapling 时自动运行跨平台安装器（macOS/Windows/Linux 兼容）。
+本地可用：Node CLI/WebUI + Python Scrapling 0.5.4（`.venv`）通过 57 项自动化测试；支持 WebUI「下载 .txt」与 CLI `export` 导出完整 TXT；支持 `/series/<id>` 系列分页解析与按顺序逐篇限频同步、书架聚合与系列合并导出；Scrapling `StealthyFetcher` + `solve_cloudflare=true` 已实机抓取作品 85531666 并解析成功（`--via stealthy`，未降级）。AO3 当前对出口 IP 返回 Cloudflare 托管挑战（403 "Shields are up!" / `cf_chl_opt`）；stealthy 通道可自动求解通过，Scrapling `http` 通道在挑战下返回 403 并进入冷却。OpenCLI 集成已移除。服务启动前自动做环境检查（Node/Python/Scrapling/Chrome），缺少 Scrapling 时自动运行跨平台安装器（macOS/Windows/Linux 兼容）。
 
 ## 待办
 

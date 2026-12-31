@@ -20,7 +20,7 @@
 | 缓存 | `src/cache.js` | `works/<id>/{meta.json,content.md}` 与 `series/<id>/meta.json` 原子读写、列表 |
 | 领域/配置 | `src/url.js` `src/config.js` `src/errors.js` | `parseAo3Target`（作品 `/works/<id>` + 系列 `/series/<id>`）、`parseWorkRef` / `parseSeriesRef`；env 配置（最小间隔硬下限 6000、跨平台 venv Python 推导）、typed error |
 | 依赖安装 | `scripts/setup-scrapling.js` | `npm run setup`：跨平台 Node 脚本创建 `.venv`（macOS/Linux `bin/python`，Windows `Scripts/python.exe`）并安装 `scrapling[fetchers]` |
-| 测试 | `test/` | `node --test`，55 项，合成 fixture（`work.html` / `series.html`）不含真实作品正文 |
+| 测试 | `test/` | `node --test`，57 项，合成 fixture（`work.html` / `series.html`）不含真实作品正文 |
 
 ## 架构
 
@@ -31,7 +31,7 @@
 ## 常用命令
 
 ```bash
-node --test                          # 全量测试（当前 55 个）
+node --test                          # 全量测试（当前 57 个）
 npm test                             # 等价
 npm run setup                        # 跨平台 Node 安装器：创建 .venv 并安装 scrapling[fetchers]
 node bin/ao3r.js setup --json        # 检查 Scrapling 运行时（Python / Scrapling / 浏览器）
@@ -60,7 +60,7 @@ AO3R_DATA_DIR=/tmp/ao3r-smoke node bin/ao3r.js ...           # 用临时数据�
 - **章节选择器不能只按 class。** 章节内部还有 `.chapter.preface` 也带 `chapter` class；必须匹配 `id="chapter-N"`。
 - **单章作品 #chapters 结构不同。** 新版 AO3 单章页是 `#chapters > h3.landmark + div.userstuff`，没有 `id="chapter-N"`，`userstuff` 也没有 `module` class；解析回退必须接受纯 `userstuff`（`test/parser.test.js` 覆盖）。
 - **`textOf` 会跳过 `<title>`/`<script>` 等标签。** 取文档 `<title>` 回退用 `rawTextOf`，不要用 `textOf`。
-- **范围边界（已扩展）：`/works/<id>` 单篇 + `/series/<id>` 系列。** 系列页仅用于获取该系列的有序作品列表（含其 `?page=N` 分页），仍然不做站内搜索、标签列表、书签、`/downloads/`、登录。`parseAo3Target` 区分 `type:'work'|'series'`；`parseWorkRef` 只接受作品，`parseSeriesRef` 只接受系列。
+- **范围边界（已扩展）：`/works/<id>` 单篇 + `/series/<id>` 系列。** 作品链接允许 `?view_full_work=true` 全文参数与 `/works/<id>/chapters/<cid>` 单章路径，二者都归一化为同一 `workId` 和 `canonicalUrl = /works/<id>?view_full_work=true&view_adult=true`，整篇抓取并缓存全部章节；不同 URL 形态共享同一份缓存。系列页仅用于获取该系列的有序作品列表（含其 `?page=N` 分页），仍然不做站内搜索、标签列表、书签、`/downloads/`、登录。`parseAo3Target` 区分 `type:'work'|'series'`；`parseWorkRef` 只接受作品，`parseSeriesRef` 只接受系列。
 - **系列页解析规则（`parseSeriesHtml`）。** 元数据在 `dl.series.meta.group`（Creator/Series Begun/Series Updated/Description/Notes/嵌套 `dl.stats`）；作品按 DOM 顺序取 `ul.series.work.index.group > li[id^="work_"]`，标题 `h4.heading a[href^="/works/"]`，作者 `a[rel~=author]`，fandom `.fandoms .tag`；**DOM 顺序即系列顺序，不要按 workId 排序**。分页识别 `.pagination` 内 `a.next_page` / `rel=next` / 文本 Next，或同路径 `?page=N` 中大于当前页的最小页；最多跟随 `MAX_SERIES_PAGES = 50` 页并去重 workId 保持首次出现顺序。详见 `docs/solutions/parsing/ao3-series-pages.md`。
 - **系列同步必须逐请求受限频约束。** `ensureSeriesByRef` 每页、每篇都单独走 `fetchThroughChannels`/`ensureWorkByRef`（各自 `limiter.withLock` + `waitForSlot`），绝不并发或一次拿锁包住整批；默认只抓未缓存作品，`--refresh`/勾选重新同步会重新抓系列页并刷新全部作品；系列记录只在全部作品成功后写入 `series/<id>/meta.json`，中途失败已缓存的作品保留，重试会跳过缓存作品。
 - **书架聚合与系列导出顺序。** WebUI `/api/works` 同时返回 `works` 与 `series`，属于已缓存系列的 work 只在系列分组下显示子项；系列详情 `/api/series/:id` 按 `workIds` 顺序返回完整作品；`exportSeries` 严格按 `workIds` 顺序合并（`【第 i / N 篇】` 分隔）；`series/<id>/meta.json` 存 `workIds`、`works` 摘要、`pageCount`、`fetchedAt`/`fetchedVia`/`fallback` 等。
