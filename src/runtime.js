@@ -23,6 +23,13 @@ export function createRuntime(env = process.env, overrides = {}) {
   };
   const service =
     overrides.service ||
-    createService({ config, cache, limiter, fetchers, clock: overrides.clock });
+    createService({
+      config,
+      cache,
+      limiter,
+      fetchers,
+      clock: overrides.clock,
+      logger: overrides.logger ?? { warn: (message) => console.error(message) },
+    });
   return { config, cache, limiter, fetchers, service };
 }

@@ -38,6 +38,7 @@ AO3Reader 优先使用 opencli 私有适配器 `ao3 page` 经真实 Chrome 桥�
 - **在 catch 里直接 fallback 到 HTTP**：跳过限频槽位，可能在几秒内产生两次网络尝试，违背「≥6 秒、单并发」的自律约束。
 - **在 `detectHtmlBlock` 里见到 challenge 关键词就判 `PLATFORM_BLOCKED`**：正常 AO3 作品正文可能恰好包含这些短语；必须仅在页面不是 `#workskin` 作品页时才判定。
 - **在 `textOf` 里取文档 `<title>`**：`textOf` 跳过 `skip` 标签（含 `<title>`），回退标题需要 `rawTextOf`。
+- **opencli 适配器省略 `navigateBefore: false`**：OpenCLI 对 `Strategy.COOKIE` + `domain` 会自动先预导航到 `https://archiveofourown.org`，每次抓取先多发一次 AO3 首页请求（不经限频器计数），再走 `func` 的作品页请求；连上后续 HTTP 降级很容易触发 429。现象：首次在 WebUI 抓取即 429，`state.json` 显示 `lastVia: "http"`（说明 opencli 阶段先失败/被风控，随后 HTTP 也 429）。修复：适配器声明 `navigateBefore: false`，只由 `func` 内 `page.goto(targetUrl)` 发起唯一一次导航；并在 `fetchers.js` 补充 `Retry later` / `Just a moment...` / `Enable JavaScript and cookies` 分类、在 `service.js` 降级前向 stderr 打印 opencli 失败原因便于排查。
 
 ## Solution
 
@@ -70,6 +71,7 @@ AO3Reader 优先使用 opencli 私有适配器 `ao3 page` 经真实 Chrome 桥�
 ## Prevention
 
 - 任何新增抓取通道或错误类型都要先定义「是否可降级」，并保证降级前重新经过 `waitForSlot`。
+- 私有 opencli 适配器自己 `page.goto` 时必须显式 `navigateBefore: false`，并保留 `test/adapter.test.js` 的静态断言；每次真实抓取只能有 1 次作品页导航（浏览器加载页面静态资源除外）。
 - 错误分类改动必须补 `test/fetchers.test.js` 的对应断言；不要把未知错误默认当作限流。
 - 想强制直连时使用 `--via http` / `AO3R_FETCH_MODE=http`，不要为了省 6 秒绕过限频状态。
 - 排查时 `opencli doctor` 先确认扩展连接；浏览器桥接恢复后按 `ROADMAP.md` P2-01 做一次 `--via opencli` 实机复验。

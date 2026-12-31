@@ -158,12 +158,12 @@ function classifyOpencliError(error, stdout, stderr) {
       { cause: error },
     );
   }
-  if (/too many requests|rate limit|429|robot/.test(lower)) {
+  if (/too many requests|rate limit|429|robot|retry later/.test(lower)) {
     return new AppError('RATE_LIMITED', 'opencli reported AO3 rate limiting (429/robot page).', {
       cause: error,
     });
   }
-  if (/forbidden|403|cloudflare|challenge|access denied/.test(lower)) {
+  if (/forbidden|403|cloudflare|challenge|access denied|just a moment|attention required|enable javascript and cookies/.test(lower)) {
     return new AppError('PLATFORM_BLOCKED', 'opencli reported AO3 access block (403/challenge).', {
       cause: error,
     });

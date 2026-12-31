@@ -47,6 +47,10 @@ cli({
   domain: 'archiveofourown.org',
   strategy: Strategy.COOKIE,
   browser: true,
+  // AO3Reader 在 func 内显式 page.goto 到作品页；必须关闭 OpenCLI 的
+  // COOKIE+domain 默认预导航，否则每次抓取会先额外请求一次 AO3 首页，
+  // 既绕过限频计数，也容易触发 429。
+  navigateBefore: false,
   args: [
     {
       name: 'url',

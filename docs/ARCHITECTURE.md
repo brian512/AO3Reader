@@ -96,7 +96,7 @@ stateDiagram-v2
 | `src/server.js` | `createServer({service,publicDir})`、`startServer({service,config,port,host})` |
 | `src/cli.js` | `runCli(argv, io)`：命令解析、`--format`、`--via`、`--refresh`、`--no-content`；错误输出 |
 | `src/adapter-install.js` | `installAdapter({targetPath})` 复制 `adapters/ao3/page.js` 并幂等判断 |
-| `adapters/ao3/page.js` | OpenCLI 私有适配器：`site:'ao3', name:'page', strategy: COOKIE, browser:true`；参数 `url`；columns `url,title,html` |
+| `adapters/ao3/page.js` | OpenCLI 私有适配器：`site:'ao3', name:'page', strategy: COOKIE, browser:true, navigateBefore:false`；参数 `url`；columns `url,title,html`。**必须保留 `navigateBefore:false`**：OpenCLI 对 COOKIE+domain 默认会先预导航到 `https://archiveofourown.org`，会额外发一次不受限频器管理的 AO3 首页请求；本适配器在 `func` 内只做一次 `page.goto` 到作品页 |
 | `public/*` | `index.html` 结构；`style.css`（浅/深色变量、响应式）；`app.js`（书架/阅读器/状态轮询）；`markdown.js`（纯函数安全渲染，可单测） |
 
 ## 四、存储布局与数据 schema

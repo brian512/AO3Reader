@@ -10,7 +10,7 @@ import { APP_VERSION } from './config.js';
 
 const FALLBACKABLE = new Set(['OPENCLI_UNAVAILABLE', 'OPENCLI_FAILED']);
 
-export function createService({ config, cache, limiter, fetchers, clock = () => new Date() }) {
+export function createService({ config, cache, limiter, fetchers, clock = () => new Date(), logger = null }) {
   const httpFetcher = fetchers.http;
   const opencliFetcher = fetchers.opencli;
 
@@ -123,6 +123,9 @@ export function createService({ config, cache, limiter, fetchers, clock = () => 
             FALLBACKABLE.has(appError.code);
           if (canFallback) {
             lastError = appError;
+            logger?.warn?.(
+              `[ao3r] opencli channel failed (${appError.code}: ${appError.message}); waiting one rate slot before falling back to http`,
+            );
             continue;
           }
           throw appError;

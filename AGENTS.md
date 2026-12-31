@@ -51,6 +51,8 @@ AO3R_DATA_DIR=/tmp/ao3r-smoke node bin/ao3r.js ...        # 用临时数据目�
 - **`content.md` 只含章节正文 + `##` 标题 + `## End Notes`。** 标题、摘要、作者注释、标签、统计在 `meta.json`；复制/下载/`# title` 前置由调用方（CLI `cat` 只输出 content.md，WebUI 复制/下载会加 H1）。
 - **缓存目录默认在 `~/.ao3reader`，不要在仓库内提交缓存。** `.gitignore` 已忽略 `data/`，不要改默认值到 repo 内。
 - **opencli 适配器是双份文件。** 仓库源 `adapters/ao3/page.js`，安装副本 `~/.opencli/clis/ao3/page.js`；改完源文件必须 `npm run setup` 并 `opencli validate ao3`。它只返回原始 HTML，字段解析统一在 `src/parser.js`。
+- **opencli 适配器必须保留 `navigateBefore: false`。** OpenCLI 对 `Strategy.COOKIE` + `domain` 默认会先预导航到 `https://archiveofourown.org`，导致每次抓取额外发一次 AO3 首页请求（不受限频计数、易触发 429）；`page.goto` 只允许在 `func` 内显式调用一次。`test/adapter.test.js` 做了静态防回归。
+- **降级诊断看 stderr。** `auto` 模式 opencli 失败降级前会在 stderr 打印 `[ao3r] opencli channel failed (...)`；排查 429 时先看这条原因，不要盲目清 `state.json` 冷却。
 - **不要改用 `opencli web read`。** 曾实测可取整页 Markdown，但带导航噪声且拿不到干净结构化字段；当前方案是私有适配器取 HTML + 本地解析。
 - **Node ≥ 22。** 依赖原生 `fetch`、`AbortSignal.timeout`、`node:test`；没有 `npm install` 步骤。
 - **WebUI 无鉴权且默认只绑 `127.0.0.1`。** 不要把 `--host`/`AO3R_HOST` 改成 `0.0.0.0` 暴露到公网；POST 接口依赖 JSON Content-Type 与同源 Origin 校验防 CSRF。
