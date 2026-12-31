@@ -127,7 +127,7 @@ stateDiagram-v2
 | `src/runtime.js` | `createRuntime(env, overrides)` 装配 config/cache/limiter/fetchers/service |
 | `src/server.js` | `createServer({service,publicDir})`、`startServer({service,config,port,host})` |
 | `src/cli.js` | `runCli(argv, io)`：命令解析、`--format`、`--via`、`--refresh`、`--no-content`、`setup` 检查 Scrapling；错误输出 |
-| `public/*` | `index.html` 结构；`style.css`（浅/深色变量、响应式）；`app.js`（书架/阅读器/状态轮询）；`markdown.js`（纯函数安全渲染，可单测） |
+| `public/*` | `index.html` 结构；`style.css`（浅/深色变量、响应式）；`app.js`（书架/阅读器/系列与分篇折叠展开（书架折叠状态持久化在 `localStorage` `ao3r-collapsed-series`）/右下角一键回顶部/状态轮询）；`markdown.js`（纯函数安全渲染，可单测） |
 
 ### Node ↔ Python 桥接协议
 

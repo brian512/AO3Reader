@@ -24,7 +24,7 @@ audience: ai-agent
 | 启动环境检查与自动安装（Node/Python/Scrapling/浏览器）+ macOS/Windows 兼容 | done | `src/environment.js`、`scripts/setup-scrapling.js`、`scripts/scrapling_fetch.py` 平台探测；`server` 启动前检查、缺失自动安装并复查、失败给指引仍启动 WebUI；`AO3R_AUTO_INSTALL=0` 可关闭自动安装 |
 | AO3 解析器（元数据、全部章节、HTML→Markdown、错误页识别、单章 `userstuff` 回退） | done | `src/parser.js`、`test/parser.test.js`；已用真实页面（临时）校验多章与单章结构 |
 | CLI `ao3r`（read/list/show/cat/status/serve/setup，JSON 契约 + 退出码） | done | `bin/ao3r.js`、`src/cli.js`、`test/cli.test.js`；`setup` 检查 Scrapling 运行时 |
-| 本地 WebUI（书架、阅读器、缓存/刷新、复制/下载 Markdown、下载完整 TXT、限频状态） | done | `src/server.js`、`public/`、`test/server.test.js`；已 headless 截图核对 |
+| 本地 WebUI（书架、阅读器、系列/分篇折叠展开、一键回顶部、缓存/刷新、复制/下载 Markdown、下载完整 TXT、限频状态） | done | `src/server.js`、`public/`、`test/server.test.js`；已 headless 截图与交互核对 |
 | 完整 TXT 导出（WebUI 下载 .txt + CLI `export`，元数据头/简介/注释/全章节，Windows 安全文件名） | done | `src/exporter.js`、`src/cli.js`、`src/server.js`、`test/exporter.test.js` |
 | 连载/系列/分页与书架聚合（`/series/<id>` 分页解析、按顺序逐篇限频同步、`series/<id>/meta.json`、WebUI 系列分组+聚合阅读、CLI/WebUI 按顺序合并导出 TXT/MD） | done | `src/url.js`、`src/parser.js` `parseSeriesHtml`、`src/cache.js`、`src/service.js` `ensureSeries`/`ensureTarget`、`src/exporter.js` `exportSeries`、`public/`、`test/fixtures/series.html` |
 | 测试套件（57 项，`node --test`） | done | `test/*.test.js`、`test/fixtures/work.html` / `series.html`（合成） |

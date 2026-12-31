@@ -1,6 +1,25 @@
 import { renderMarkdown } from './markdown.js';
 
 const $ = (id) => document.getElementById(id);
+const COLLAPSED_SERIES_KEY = 'ao3r-collapsed-series';
+
+function loadCollapsedSeries() {
+  try {
+    const raw = localStorage.getItem(COLLAPSED_SERIES_KEY);
+    const list = raw ? JSON.parse(raw) : [];
+    return new Set(Array.isArray(list) ? list.map(String) : []);
+  } catch {
+    return new Set();
+  }
+}
+
+function saveCollapsedSeries() {
+  try {
+    localStorage.setItem(COLLAPSED_SERIES_KEY, JSON.stringify([...state.collapsedSeries]));
+  } catch {
+    // Storage may be disabled; collapsing still works for this session.
+  }
+}
 
 const state = {
   works: [],
@@ -10,6 +29,7 @@ const state = {
   current: null,
   currentSeries: null,
   seriesWorks: [],
+  collapsedSeries: loadCollapsedSeries(),
   busy: false,
   rate: {
     minIntervalMs: 6000,
@@ -205,8 +225,10 @@ function renderLibrary() {
 
   for (const series of state.series) {
     const workIds = Array.isArray(series.workIds) ? series.workIds : [];
+    const seriesKey = String(series.seriesId);
+    const collapsed = state.collapsedSeries.has(seriesKey);
     const li = document.createElement('li');
-    li.className = 'series-group';
+    li.className = `series-group${collapsed ? ' is-collapsed' : ''}`;
 
     const card = document.createElement('button');
     card.type = 'button';
@@ -232,12 +254,30 @@ function renderLibrary() {
       meta,
     );
     card.addEventListener('click', () => {
+      if (state.collapsedSeries.delete(seriesKey)) saveCollapsedSeries();
       selectSeries(series.seriesId);
     });
-    li.append(card);
+
+    const toggle = document.createElement('button');
+    toggle.type = 'button';
+    toggle.className = 'series-toggle';
+    toggle.dataset.seriesId = seriesKey;
+    toggle.textContent = collapsed ? '▸' : '▾';
+    toggle.title = collapsed ? '展开系列' : '折叠系列';
+    toggle.setAttribute('aria-label', toggle.title);
+    toggle.setAttribute('aria-expanded', String(!collapsed));
+    toggle.addEventListener('click', (event) => {
+      event.stopPropagation();
+      if (state.collapsedSeries.has(seriesKey)) state.collapsedSeries.delete(seriesKey);
+      else state.collapsedSeries.add(seriesKey);
+      saveCollapsedSeries();
+      renderLibrary();
+    });
+    li.append(card, toggle);
 
     const children = document.createElement('ol');
     children.className = 'series-children';
+    children.hidden = collapsed;
     workIds.forEach((workId, index) => {
       groupedWorkIds.add(workId);
       const work = workMap.get(workId);
@@ -376,9 +416,19 @@ function renderSeriesWork(work, index, total) {
   const open = el('button', 'ghost-btn', '单独阅读');
   open.type = 'button';
   open.addEventListener('click', () => selectWork(work.workId));
-  actions.append(download, open);
+  const toggle = el('button', 'ghost-btn series-work-toggle', '折叠本篇');
+  toggle.type = 'button';
+  toggle.setAttribute('aria-expanded', 'true');
+  actions.append(download, open, toggle);
   header.append(actions);
   section.append(header);
+
+  const body = el('div', 'series-work-body');
+  toggle.addEventListener('click', () => {
+    body.hidden = !body.hidden;
+    toggle.textContent = body.hidden ? '展开本篇' : '折叠本篇';
+    toggle.setAttribute('aria-expanded', String(!body.hidden));
+  });
 
   if (work.summary) {
     const summary = el('div', 'summary');
@@ -386,7 +436,7 @@ function renderSeriesWork(work, index, total) {
       el('span', 'summary-label', 'Summary'),
       document.createTextNode(work.summary),
     );
-    section.append(summary);
+    body.append(summary);
   }
 
   const meta = el('div', 'work-footer');
@@ -396,11 +446,12 @@ function renderSeriesWork(work, index, total) {
   if (work.published) pieces.push(`发布 ${work.published}`);
   if (work.updated) pieces.push(`更新 ${work.updated}`);
   for (const piece of pieces) meta.append(el('span', '', piece));
-  section.append(meta);
+  body.append(meta);
 
   const prose = el('div', 'prose');
   prose.innerHTML = renderMarkdown(work.content || '');
-  section.append(prose);
+  body.append(prose);
+  section.append(body);
   return section;
 }
 
@@ -717,12 +768,21 @@ async function handleSubmit(event) {
   }
 }
 
+function updateBackToTop() {
+  $('back-to-top').hidden = window.scrollY < 240;
+}
+
 function bindEvents() {
   $('fetch-form').addEventListener('submit', handleSubmit);
   $('copy-btn').addEventListener('click', copyCurrent);
   $('download-btn').addEventListener('click', downloadCurrent);
   $('refresh-btn').addEventListener('click', refreshCurrent);
   $('series-refresh-btn').addEventListener('click', refreshSeries);
+  $('back-to-top').addEventListener('click', () => {
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  });
+  window.addEventListener('scroll', updateBackToTop, { passive: true });
+  updateBackToTop();
   window.addEventListener('hashchange', () => {
     const hash = location.hash.replace(/^#/, '');
     const seriesMatch = hash.match(/^series-(\d+)$/);
